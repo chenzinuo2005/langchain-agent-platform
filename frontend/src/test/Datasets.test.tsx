@@ -1,0 +1,101 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import { message } from "antd";
+import { api } from "../api";
+import Datasets from "../pages/Datasets";
+import type { DatasetItem } from "../types";
+
+const { mockNavigate } = vi.hoisted(() => ({ mockNavigate: vi.fn() }));
+
+vi.mock("react-router-dom", () => ({
+  useNavigate: () => mockNavigate,
+  useParams: () => ({}),
+}));
+
+vi.mock("../api", () => ({
+  api: vi.fn(),
+  apiUpload: vi.fn(),
+}));
+
+vi.mock("antd", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("antd")>();
+  return {
+    ...actual,
+    message: {
+      error: vi.fn(),
+      success: vi.fn(),
+      warning: vi.fn(),
+    },
+  };
+});
+
+function makeDataset(over: Partial<DatasetItem> = {}): DatasetItem {
+  return {
+    id: 1,
+    name: "产品手册",
+    description: "产品说明文档",
+    indexing_technique: "high_quality",
+    provider_id: 1,
+    embedding_model: "bge-m3",
+    embedding_dim: 768,
+    index_config: {},
+    retrieve_config: {},
+    status: "ready",
+    doc_count: 3,
+    segment_count: 42,
+    created_at: "2026-01-01T00:00:00",
+    tools: [],
+    ...over,
+  };
+}
+
+function mockDatasetsApi(items: DatasetItem[]) {
+  vi.mocked(api).mockImplementation(async (path: string) => {
+    if (path === "/api/datasets") return items;
+    return [];
+  });
+}
+
+describe("Datasets 列表页", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockDatasetsApi([]);
+  });
+
+  it("渲染知识库卡片：名称、描述、状态徽标", async () => {
+    mockDatasetsApi([
+      makeDataset({ id: 1, name: "产品手册", description: "产品说明文档", status: "ready" }),
+      makeDataset({ id: 2, name: "运营知识库", description: "运营分析数据", status: "indexing" }),
+      makeDataset({ id: 3, name: "废弃库", description: "已停用", status: "failed" }),
+    ]);
+    render(<Datasets />);
+    expect(await screen.findByText("产品手册")).toBeInTheDocument();
+    expect(screen.getByText("运营知识库")).toBeInTheDocument();
+    expect(screen.getByText("废弃库")).toBeInTheDocument();
+    expect(screen.getByText("产品说明文档")).toBeInTheDocument();
+    expect(screen.getByText("就绪")).toBeInTheDocument();
+    expect(screen.getByText("索引中")).toBeInTheDocument();
+    expect(screen.getByText("失败")).toBeInTheDocument();
+  });
+
+  it("存在新建知识库按钮", async () => {
+    mockDatasetsApi([makeDataset()]);
+    render(<Datasets />);
+    expect(await screen.findByRole("button", { name: /新建知识库/ })).toBeInTheDocument();
+  });
+
+  it("空列表显示空态提示", async () => {
+    render(<Datasets />);
+    expect(
+      await screen.findByText("还没有知识库，点击上方「新建知识库」开始")
+    ).toBeInTheDocument();
+  });
+
+  it("加载失败时调用 message.error", async () => {
+    vi.mocked(api).mockRejectedValue(new Error("接口挂了"));
+    render(<Datasets />);
+    await waitFor(() => {
+      expect(vi.mocked(message.error)).toHaveBeenCalledWith("接口挂了");
+    });
+  });
+});

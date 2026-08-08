@@ -1,0 +1,140 @@
+export interface Provider {
+  id: number;
+  name: string;
+  provider_type: string;
+  base_url: string;
+  model_name: string;
+  temperature_default: number;
+  reasoning_effort: string | null;
+  extra_llm_kwargs: Record<string, unknown>;
+  enabled: boolean;
+  api_key: string;
+}
+
+export interface ToolItem {
+  id: number;
+  name: string;
+  description: string;
+  tool_type: "builtin" | "mcp" | "openapi" | "dataset";
+  config_json: Record<string, unknown>;
+  enabled: boolean;
+  agents: { id: number; name: string }[];
+}
+
+export interface KbRetrievalTopHit {
+  document_name: string | null;
+  chunk_index: number;
+  score: number | null;
+  snippet: string | null;
+}
+
+export interface KbRetrievalEvent {
+  dataset_id: number;
+  dataset_name: string;
+  query: string;
+  hits: number;
+  top_hits: KbRetrievalTopHit[];
+}
+
+export interface AgentItem {
+  id: number;
+  name: string;
+  description: string;
+  system_prompt: string;
+  reasoning_mode: "tool_calling" | "react" | "plan_execute";
+  provider_id: number;
+  tool_ids: number[];
+  max_iterations: number;
+  temperature: number | null;
+  reasoning_effort: string | null;
+}
+
+export interface WorkflowItem {
+  id: number;
+  name: string;
+  description: string;
+  orchestrator_agent_id: number;
+  child_agent_ids: number[];
+  max_iterations: number;
+  max_sub_agent_calls: number;
+}
+
+export type DatasetStatus = "none" | "indexing" | "ready" | "failed";
+
+export interface DatasetItem {
+  id: number;
+  name: string;
+  description: string;
+  indexing_technique: "economy" | "high_quality";
+  provider_id: number;
+  embedding_model: string;
+  embedding_dim: number;
+  index_config: Record<string, unknown>;
+  retrieve_config: Record<string, unknown>;
+  status: DatasetStatus;
+  doc_count: number;
+  segment_count: number;
+  created_at: string;
+  tools: { id: number; name: string }[];
+}
+
+export interface DatasetDocumentItem {
+  id: number;
+  dataset_id: number;
+  name: string;
+  source_type: "upload" | "text";
+  status: "pending" | "indexing" | "ready" | "failed";
+  error: string;
+  enabled: boolean;
+  chunk_count: number;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface DatasetSegmentItem {
+  id: number;
+  dataset_id: number;
+  document_id: number;
+  document_name: string;
+  chunk_index: number;
+  content: string;
+  tokens: number;
+}
+
+export interface RetrieveRequest {
+  query: string;
+  top_k?: number;
+  score_threshold?: number;
+  search_method?: "keyword" | "vector" | "hybrid";
+}
+
+export interface RetrieveHit {
+  segment_id: number;
+  document_id: number;
+  document_name: string;
+  chunk_index: number;
+  content: string;
+  score: number;
+}
+
+export interface RetrieveOut {
+  query: string;
+  config_used: {
+    search_method: string;
+    top_k: number;
+    score_threshold: number | null;
+  };
+  total: number;
+  hits: RetrieveHit[];
+}
+
+export interface PreviewChunk {
+  index: number;
+  content: string;
+  tokens: number;
+}
+
+export interface PreviewOut {
+  chunks: PreviewChunk[];
+  total: number;
+}

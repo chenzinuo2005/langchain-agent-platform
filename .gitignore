@@ -1,0 +1,26 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+data/
+backend/requirements.txt
+
+# Node
+node_modules/
+frontend/dist/
+
+# Databases / logs / caches
+*.db
+*.db-wal
+*.db-shm
+*.log
+.pytest_cache/
+.coverage
+.idea/

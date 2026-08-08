@@ -1,0 +1,12 @@
+services:
+  backend:
+    build: ./backend
+    container_name: agent-platform
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - DATABASE_URL=sqlite:////app/data/agent_platform.db
+      - RAG_FILES_DIR=/app/data
+    restart: unless-stopped
