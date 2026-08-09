@@ -9,8 +9,8 @@ import logging
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, UsageMetadata
+from langchain_core.outputs import ChatGeneration, ChatResult, LLMResult
 from sqlmodel import Session
 
 from conftest import _FakeToolCallingChatModel, make_agent, make_provider
@@ -129,6 +129,115 @@ def test_workflow_sub_agent_calls_counted_by_top_level_handler(client, monkeypat
     assert sub_model.invoke_count == 1
     assert len(handler.calls) == 3
     assert sum(1 for c in handler.calls if c["error"] == "") == 3
+
+
+# ---------------------------------------------------------------------------
+# P1-2 on_llm_end 直接提取 token：on_llm_end 收到的是 LLMResult（usage 在 message 上），
+# 兼容 usage_metadata（标准键）与 additional_kwargs["usage"]（OpenAI 风格键）两种形态
+# ---------------------------------------------------------------------------
+def _run_on_llm_end(handler: UsageCallbackHandler, result: ChatResult) -> dict:
+    handler.on_llm_start({}, [["hi"]], run_id="r1",
+                         invocation_params={"model": "deepseek-chat"})
+    handler.on_llm_end(result, run_id="r1")
+    assert len(handler.calls) == 1
+    return handler.calls[0]
+
+
+def test_on_llm_end_captures_tokens_from_usage_metadata():
+    """usage_metadata（langchain-core 标准键 input_tokens/output_tokens）→ calls 正确捕获。"""
+    handler = UsageCallbackHandler()
+    msg = AIMessage(
+        content="hi",
+        usage_metadata=UsageMetadata(input_tokens=123, output_tokens=45, total_tokens=168),
+    )
+    call = _run_on_llm_end(handler, ChatResult(generations=[ChatGeneration(message=msg)]))
+    assert call["prompt_tokens"] == 123
+    assert call["completion_tokens"] == 45
+    assert call["model"] == "deepseek-chat"
+    assert call["error"] == ""
+
+
+def test_on_llm_end_captures_tokens_from_additional_kwargs_usage():
+    """additional_kwargs["usage"]（OpenAI 风格 prompt_tokens/completion_tokens）→ 正确捕获。"""
+    handler = UsageCallbackHandler()
+    msg = AIMessage(
+        content="hi",
+        additional_kwargs={"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+    )
+    call = _run_on_llm_end(handler, ChatResult(generations=[ChatGeneration(message=msg)]))
+    assert call["prompt_tokens"] == 10
+    assert call["completion_tokens"] == 5
+
+
+def test_on_llm_end_usage_metadata_dict_keys_compatible():
+    """usage_metadata 以 dict 形态出现且用 OpenAI 风格键 → 仍正确捕获（键名双兼容）。
+
+    AIMessage 构造器会对 usage_metadata 做 pydantic 校验，这里用 model_construct
+    模拟个别集成直接塞原始 dict 的场景。
+    """
+    handler = UsageCallbackHandler()
+    msg = AIMessage.model_construct(
+        content="hi", usage_metadata={"prompt_tokens": 7, "completion_tokens": 3}
+    )
+    call = _run_on_llm_end(handler, ChatResult(generations=[ChatGeneration(message=msg)]))
+    assert call["prompt_tokens"] == 7
+    assert call["completion_tokens"] == 3
+
+
+def test_on_llm_end_aggregates_multiple_generations():
+    """多条 generation 各自带 usage → 汇总，不丢任一来源。"""
+    handler = UsageCallbackHandler()
+    msgs = [
+        AIMessage(content="a", usage_metadata=UsageMetadata(input_tokens=100, output_tokens=20, total_tokens=120)),
+        AIMessage(content="b", additional_kwargs={"usage": {"prompt_tokens": 30, "completion_tokens": 10}}),
+    ]
+    result = ChatResult(generations=[ChatGeneration(message=m) for m in msgs])
+    call = _run_on_llm_end(handler, result)
+    assert call["prompt_tokens"] == 130
+    assert call["completion_tokens"] == 30
+
+
+def test_on_llm_end_llm_output_token_usage_fallback():
+    """消息无 usage 时兜底 llm_output.token_usage（原始 OpenAI usage dict）。"""
+    handler = UsageCallbackHandler()
+    msg = AIMessage(content="hi")
+    result = ChatResult(
+        generations=[ChatGeneration(message=msg)],
+        llm_output={"token_usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}},
+    )
+    call = _run_on_llm_end(handler, result)
+    assert call["prompt_tokens"] == 7
+    assert call["completion_tokens"] == 3
+
+
+def test_on_llm_end_nested_llm_result_shape():
+    """真实回调形态：LLMResult.generations 是嵌套 list[list[ChatGeneration]]
+    （agenerate 按 run 再包一层）→ 必须逐层展开，token 仍正确捕获。"""
+    handler = UsageCallbackHandler()
+    msg = AIMessage(
+        content="hi",
+        usage_metadata=UsageMetadata(input_tokens=200, output_tokens=80, total_tokens=280),
+    )
+    llm_result = LLMResult(
+        generations=[[ChatGeneration(message=msg)]],
+        llm_output={"model_name": "deepseek-chat"},
+    )
+    handler.on_llm_start({}, [["hi"]], run_id="r1",
+                         invocation_params={"model": "deepseek-chat"})
+    handler.on_llm_end(llm_result, run_id="r1")
+    assert len(handler.calls) == 1
+    call = handler.calls[0]
+    assert call["prompt_tokens"] == 200
+    assert call["completion_tokens"] == 80
+
+
+def test_on_llm_end_without_usage_yields_zero_tokens():
+    """无 usage 信息的消息 → 0 token 记录，不抛错。"""
+    handler = UsageCallbackHandler()
+    msg = AIMessage(content="hi")
+    call = _run_on_llm_end(handler, ChatResult(generations=[ChatGeneration(message=msg)]))
+    assert call["prompt_tokens"] == 0
+    assert call["completion_tokens"] == 0
 
 
 # ---------------------------------------------------------------------------

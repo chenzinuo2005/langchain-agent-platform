@@ -14,11 +14,37 @@ logger = logging.getLogger(__name__)
 
 
 class TaskIndexFailed(RuntimeError):
-    """索引任务内存在 status=failed 文档时抛出：worker 据此把 task 置 failed 并回写失败文档数。"""
+    """索引任务全部文档失败时抛出：worker 据此把 task 置 failed 并回写失败文档数。"""
 
     def __init__(self, message: str, failed_documents: int):
         super().__init__(message)
         self.failed_documents = failed_documents
+
+
+class TaskIndexPartialFailed(RuntimeError):
+    """全库重建部分文档失败：任务仍置 succeeded，error 记首条失败原因，result 含失败计数。"""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = result
+
+
+def _index_dataset_summary(doc_ids: list[int]) -> dict:
+    """独立 Session 统计全库重建后的文档终态：{indexed, failed, failed_documents, first_error}。"""
+    with Session(engine) as session:
+        rows = session.exec(
+            select(DatasetDocument)
+            .where(DatasetDocument.id.in_(doc_ids))
+            .order_by(DatasetDocument.id)
+        ).all()
+    failed_rows = [d for d in rows if d.status == "failed"]
+    first_error = (failed_rows[0].error or "文档索引失败")[:500] if failed_rows else ""
+    return {
+        "indexed": sum(1 for d in rows if d.status == "ready"),
+        "failed": len(failed_rows),
+        "failed_documents": len(failed_rows),
+        "first_error": first_error,
+    }
 
 
 def _check_indexed_docs(doc_ids: list[int]) -> None:
@@ -78,6 +104,9 @@ async def _handle_index_dataset(payload: dict) -> dict:
 
     P2 空库重建（doc_ids 为空）：与同步路径「documents: 0 成功」对齐，
     直接返回 {"indexed": 0} 由 worker 置 succeeded，不再置 failed。
+    部分失败 ≠ 任务失败（P1-2 修复）：只要有文档成功 → succeeded，
+    result_json 记录 indexed/failed/failed_documents，首条失败原因进 error 字段；
+    全部失败才 failed（沿用 TaskIndexFailed 路径）。
     """
     dataset_id = payload.get("dataset_id")
     doc_ids = list(payload.get("doc_ids") or [])
@@ -90,9 +119,21 @@ async def _handle_index_dataset(payload: dict) -> dict:
     # P1-4 数据集级锁（外层 async 侧持锁）：与 API 同步索引互斥，防并发重建互相覆盖
     async with dataset_lock_for(dataset_id):
         await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
-    # 任一文档索引 failed → 整个全库重建任务置 failed
-    _check_indexed_docs(doc_ids)
-    return {"dataset_id": dataset_id, "documents": len(doc_ids)}
+    summary = _index_dataset_summary(doc_ids)
+    if summary["indexed"] == 0 and summary["failed"] > 0:
+        # 全部失败：task 置 failed + 失败文档数回写
+        raise TaskIndexFailed(summary["first_error"], summary["failed_documents"])
+    result = {
+        "dataset_id": dataset_id,
+        "documents": len(doc_ids),
+        "indexed": summary["indexed"],
+        "failed": summary["failed"],
+        "failed_documents": summary["failed_documents"],
+    }
+    if summary["failed"] > 0:
+        # 部分失败：task 仍 succeeded，失败摘要进 error/result
+        raise TaskIndexPartialFailed(summary["first_error"], result)
+    return result
 
 
 @register_handler("eval_run")
@@ -242,12 +283,21 @@ class TaskWorker:
             result = await self._run(task_type, payload)
             self._finish(task_id, status="succeeded", result=result)
         except TaskIndexFailed as exc:
-            # 文档索引失败兜底：task 置 failed，result_json 回写失败文档数，error 取首条文档错误
+            # 文档索引全部失败兜底：task 置 failed，result_json 回写失败文档数，error 取首条文档错误
             logger.error("任务文档索引失败 task_id=%s type=%s: %s", task_id, task_type, exc)
             self._finish(
                 task_id,
                 status="failed",
                 result={"failed_documents": exc.failed_documents},
+                error=str(exc)[:500],
+            )
+        except TaskIndexPartialFailed as exc:
+            # 全库重建部分失败 ≠ 任务失败：task 置 succeeded，error 记首条失败原因，result 含失败计数
+            logger.warning("任务部分文档索引失败 task_id=%s type=%s: %s", task_id, task_type, exc)
+            self._finish(
+                task_id,
+                status="succeeded",
+                result=exc.result,
                 error=str(exc)[:500],
             )
         except Exception as exc:

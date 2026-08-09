@@ -76,6 +76,37 @@ def cost_for(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     ) / 1_000_000
 
 
+def _tokens_from_usage_metadata(um) -> tuple[int, int]:
+    """从 usage_metadata（langchain-core UsageMetadata 模型或 dict）提取 (input, output)。
+
+    键名双兼容：标准键 input_tokens/output_tokens 与 OpenAI 风格 prompt_tokens/completion_tokens。
+    """
+    if um is None:
+        return 0, 0
+    if isinstance(um, dict):
+        inp = um.get("input_tokens", um.get("prompt_tokens"))
+        out = um.get("output_tokens", um.get("completion_tokens"))
+    else:
+        inp = getattr(um, "input_tokens", None) or getattr(um, "prompt_tokens", None)
+        out = getattr(um, "output_tokens", None) or getattr(um, "completion_tokens", None)
+    return int(inp or 0), int(out or 0)
+
+
+def _tokens_from_message(msg) -> tuple[int, int]:
+    """从单条消息提取 (input, output)：优先 usage_metadata，兜底 additional_kwargs["usage"]。"""
+    if msg is None:
+        return 0, 0
+    inp, out = _tokens_from_usage_metadata(getattr(msg, "usage_metadata", None))
+    if inp or out:
+        return inp, out
+    raw_usage = (getattr(msg, "additional_kwargs", None) or {}).get("usage")
+    if isinstance(raw_usage, dict):
+        inp = raw_usage.get("prompt_tokens", raw_usage.get("input_tokens"))
+        out = raw_usage.get("completion_tokens", raw_usage.get("output_tokens"))
+        return int(inp or 0), int(out or 0)
+    return 0, 0
+
+
 class UsageCallbackHandler(BaseCallbackHandler):
     """收集每次 LLM 调用的用量与耗时；全部 try/except 兜底，异常不上抛影响主流程。"""
 
@@ -104,13 +135,36 @@ class UsageCallbackHandler(BaseCallbackHandler):
             run_id = str(kwargs.get("run_id") or "")
             start = self._starts.pop(run_id, None)
             model = start[0] if start else self._model_from({}, kwargs)
-            # langchain 1.x usage_metadata: {input_tokens, output_tokens, total_tokens}
-            um = getattr(response, "usage_metadata", None) or {}
+            # langchain-core 1.5 的 on_llm_end 收到 LLMResult：usage 挂在各条 generation 的
+            # message 上（langchain-openai 1.4.x 由 _create_chat_result 把 openai SDK 响应
+            # 的 usage 写入 message.usage_metadata；部分 provider 则放在
+            # message.additional_kwargs["usage"]）。LLMResult 自身没有 usage_metadata 属性，
+            # 且 generations 是嵌套 list[list[ChatGeneration]]（agenerate 按 run 再包一层），
+            # 必须逐层展开提取（P1-2 修复点）。
+            prompt_tokens = 0
+            completion_tokens = 0
+            generations = getattr(response, "generations", None)
+            if generations:
+                for item in generations:
+                    for gen in (item if isinstance(item, (list, tuple)) else (item,)):
+                        p, c = _tokens_from_message(getattr(gen, "message", None))
+                        prompt_tokens += p
+                        completion_tokens += c
+            else:
+                # 兜底：个别集成直接把单条消息传给 on_llm_end
+                prompt_tokens, completion_tokens = _tokens_from_message(response)
+            if not (prompt_tokens or completion_tokens):
+                # 兜底：llm_output.token_usage（原始 OpenAI usage dict）
+                llm_output = getattr(response, "llm_output", None) or {}
+                token_usage = llm_output.get("token_usage")
+                if isinstance(token_usage, dict):
+                    prompt_tokens = int(token_usage.get("prompt_tokens") or token_usage.get("input_tokens") or 0)
+                    completion_tokens = int(token_usage.get("completion_tokens") or token_usage.get("output_tokens") or 0)
             latency_ms = int((time.monotonic() - start[1]) * 1000) if start else 0
             self.calls.append({
                 "model": model,
-                "prompt_tokens": int(um.get("input_tokens") or 0),
-                "completion_tokens": int(um.get("output_tokens") or 0),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
                 "latency_ms": latency_ms,
                 "error": "",
             })

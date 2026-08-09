@@ -28,8 +28,16 @@ MIGRATIONS = {
         ("level", "INTEGER NOT NULL DEFAULT 0"),
         ("enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ],
-    # 注意：evalrun 为 v4 新建表，prompt_version 已在 TABLES 建表 DDL 中，
-    # 不得重复维护在此（旧库无此表时 ALTER 会报 no such table）
+    # evalrun.prompt_version 兼容条目（必须保留，勿删）：
+    # 部分运行库的 evalrun 表是 create_all 在 prompt_version 列加入之前创建的，
+    # 表已存在但缺该列；TABLES 的 CREATE TABLE IF NOT EXISTS 不会修改已存在的表，
+    # 只有这里的 ALTER TABLE 才能把列补上（否则该库评测域一直 500）。
+    # 安全双保险：① 迁移顺序保证先建表后加列——新建库由建表 DDL 覆盖该列，
+    #    此处 PRAGMA 探测到列已存在时幂等跳过；② 表存在性防御——本条目表不存在时跳过，
+    #    不会触发 no such table（理论上该表必被 TABLES 创建，防御仅兜底）。
+    "evalrun": [
+        ("prompt_version", "INTEGER"),
+    ],
 }
 
 TABLES = {

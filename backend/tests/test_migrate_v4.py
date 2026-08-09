@@ -112,6 +112,38 @@ OLD_TABLES = {
     **{name: ddl for name, ddl in V3_TABLES.items()},
 }
 
+# 旧结构 evalrun 建表 DDL（无 prompt_version 列，模拟该列加入前已创建的库）
+OLD_EVALRUN_DDL = """
+    CREATE TABLE evalrun (
+        id INTEGER PRIMARY KEY,
+        agent_id INTEGER NOT NULL,
+        judge_provider_id INTEGER,
+        status VARCHAR NOT NULL DEFAULT 'pending',
+        dataset_json VARCHAR NOT NULL DEFAULT '[]',
+        scores_json VARCHAR NOT NULL DEFAULT '[]',
+        created_at DATETIME NOT NULL
+    )
+"""
+
+
+def _build_old_evalrun_db(path: str, with_data: bool = False) -> None:
+    """构造"evalrun 表已存在但缺 prompt_version 列"的旧结构库（其余用 v3 旧表）。"""
+    conn = sqlite3.connect(path)
+    try:
+        cur = conn.cursor()
+        for name, ddl in OLD_TABLES.items():
+            cur.execute(ddl)
+        cur.execute(OLD_EVALRUN_DDL)
+        if with_data:
+            cur.execute(
+                "INSERT INTO evalrun (agent_id, judge_provider_id, status,"
+                " dataset_json, scores_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (1, 1, "pending", "[]", "[]", "2024-01-01 00:00:00"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def _build_v3_db(path: str) -> None:
     """用 v3 旧库 DDL（8 张旧表 + v3 索引）新建库。"""
@@ -231,5 +263,49 @@ def test_existing_data_preserved(tmp_path):
         row = rows[0]
         assert row[0] == 1 and row[1] == "旧Agent"
         assert row[2] == 0 and row[3] == "[]"  # 新列默认值生效
+    finally:
+        conn.close()
+
+
+def test_evalrun_table_exists_missing_prompt_version(tmp_path):
+    """关键回归（P0）：evalrun 表已存在但缺 prompt_version 列（该列加入前建的库）
+    时，migrate_v4 必须通过 ALTER TABLE 补上该列，且已有数据完整保留。"""
+    db = str(tmp_path / "old_evalrun.db")
+    _build_old_evalrun_db(db, with_data=True)
+
+    # 迁移前确认列确实缺失（否则本测试失去意义）
+    conn = sqlite3.connect(db)
+    try:
+        assert "prompt_version" not in _cols(conn, "evalrun")
+    finally:
+        conn.close()
+
+    migrate(db)  # 不应抛 sqlite3.OperationalError
+
+    conn = sqlite3.connect(db)
+    try:
+        evalrun = _cols(conn, "evalrun")
+        assert "prompt_version" in evalrun, "evalrun.prompt_version 未被 ALTER 补上"
+        rows = conn.execute(
+            "SELECT id, agent_id, judge_provider_id, prompt_version FROM evalrun"
+        ).fetchall()
+        assert len(rows) == 1, "迁移后已有数据必须保留"
+        assert rows[0][0] == 1 and rows[0][1] == 1 and rows[0][2] == 1
+        assert rows[0][3] is None  # 新列对存量行取默认 NULL
+    finally:
+        conn.close()
+
+
+def test_evalrun_missing_prompt_version_rerun_idempotent(tmp_path):
+    """补列后再跑一次 migrate_v4：无异常、列保持存在（幂等，输出“无需迁移”）。"""
+    db = str(tmp_path / "old_evalrun.db")
+    _build_old_evalrun_db(db)
+
+    migrate(db)
+    migrate(db)  # 二次运行不应报错
+
+    conn = sqlite3.connect(db)
+    try:
+        assert "prompt_version" in _cols(conn, "evalrun")
     finally:
         conn.close()

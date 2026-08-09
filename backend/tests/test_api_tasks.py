@@ -207,21 +207,34 @@ def test_async_upload_index_failure_marks_task_failed(client):
     assert rows[0]["error"]
 
 
-def test_async_reindex_dataset_failure_marks_task_failed(client):
-    """全库重建（index_dataset）：任一文档索引 failed → task 置 failed 且失败文档数正确。"""
-    provider = make_provider(client)
-    ds = make_dataset(client, provider_id=provider["id"], indexing_technique="high_quality")
-    with Session(engine) as session:
-        row = session.get(Dataset, ds["id"])
-        row.provider_id = 999999
-        session.add(row)
-        session.commit()
-    # 先同步上传两篇文档落库（同步索引同样会 failed，但只用于构造文档）
+def test_async_reindex_dataset_partial_failure_succeeds(client):
+    """全库重建部分失败 ≠ 任务失败：1 好 1 坏 → task 置 succeeded，
+    result_json 含 indexed/failed/failed_documents，error 记首条失败原因。"""
+    ds = _mk_economy_dataset(client)
+    upload_text_doc(client, ds["id"], DOC_A, name="a.txt")   # 好文档 → ready
+    upload_text_doc(client, ds["id"], "   ", name="b.txt")   # 坏文档（空内容切分失败）→ failed
+    resp = client.post(f"/api/datasets/{ds['id']}/reindex?async=true")
+    assert resp.status_code == 200
+    task = _wait_task(resp.json()["task_id"])
+    assert task.status == "succeeded"
+    result = json.loads(task.result_json)
+    assert result["indexed"] == 1
+    assert result["failed"] == 1
+    assert result["failed_documents"] == 1
+    assert result["documents"] == 2
+    assert task.error and "文档内容为空" in task.error   # 首条失败原因进 error 字段
+    # 文档侧状态与 result 一致：好文档 ready、坏文档 failed
+    rows = client.get(f"/api/datasets/{ds['id']}/documents").json()
+    statuses = {r["name"]: r["status"] for r in rows}
+    assert statuses["a.txt"] == "ready"
+    assert statuses["b.txt"] == "failed"
+
+
+def test_async_reindex_dataset_all_failed_marks_task_failed(client):
+    """全库重建全部文档失败 → task 置 failed 且失败文档数正确（部分成功语义的边界）。"""
+    ds = _mk_economy_dataset(client)
     for name in ("a.txt", "b.txt"):
-        client.post(
-            f"/api/datasets/{ds['id']}/documents/upload",
-            files={"file": (name, DOC_A.encode("utf-8"), "text/plain")},
-        )
+        upload_text_doc(client, ds["id"], "   ", name=name)   # 空内容 → 全部索引失败
     resp = client.post(f"/api/datasets/{ds['id']}/reindex?async=true")
     assert resp.status_code == 200
     task = _wait_task(resp.json()["task_id"])
