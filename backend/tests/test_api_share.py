@@ -412,13 +412,14 @@ def test_chat_completions_rate_limit_429(client, fake_chat_llm):
     assert resp.status_code == 200
 
 
-def test_share_meta_rate_limit_429(client, fake_chat_llm):
-    """GET /api/share/{token}（share_meta）同样限流。"""
+def test_share_meta_no_rate_limit(client, fake_chat_llm):
+    """GET /api/share/{token}（share_meta）为只读元信息、不调 LLM，不做限流——
+    连续两次请求（如 React StrictMode 开发模式 effect 双执行）均须 200。"""
     p = make_provider(client)
     agent = make_agent(client, p["id"], name="元信息限流")
     token = _publish(client, agent["id"])["share_url"].split("/")[-1]
     assert client.get(f"/api/share/{token}").status_code == 200
-    assert client.get(f"/api/share/{token}").status_code == 429
+    assert client.get(f"/api/share/{token}").status_code == 200
 
 
 def test_share_rate_limit_table_expiry_cleanup(client, fake_chat_llm):
@@ -433,7 +434,8 @@ def test_share_rate_limit_table_expiry_cleanup(client, fake_chat_llm):
         stale = time.monotonic() - 120
         for i in range(1001):
             share_mod._share_last_ts[f"stale-token-{i}"] = stale
-        resp = client.get(f"/api/share/{token}")
+        # 用真正走限流路径的 POST chat 触发清理（share_meta 只读不再写限流表）
+        resp = client.post(f"/api/share/{token}/chat", json={"message": "你好"})
         assert resp.status_code == 200
         # 过期条目全部被清除，仅剩本次请求刚写入的 token 条目
         assert len(share_mod._share_last_ts) == 1

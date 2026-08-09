@@ -39,6 +39,7 @@ export default function Share() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<ShareMsg[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const metaLoadingRef = useRef<string | null>(null);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -50,9 +51,16 @@ export default function Share() {
 
   useEffect(() => {
     if (!token) return;
+    // StrictMode 下 effect 双执行（mount→unmount→remount）会重复发请求：
+    // 相同 token 且上一次请求未完成时直接跳过，完成后清除标记
+    if (metaLoadingRef.current === token) return;
+    metaLoadingRef.current = token;
     api<ShareMeta>(`/api/share/${token}`)
       .then(setMeta)
-      .catch((e) => setLoadError((e as Error).message));
+      .catch((e) => setLoadError((e as Error).message))
+      .finally(() => {
+        if (metaLoadingRef.current === token) metaLoadingRef.current = null;
+      });
   }, [token]);
 
   useEffect(() => {

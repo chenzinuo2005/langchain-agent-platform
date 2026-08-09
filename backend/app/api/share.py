@@ -89,8 +89,12 @@ def _rate_limit(token: str) -> None:
 
 @router.get("/api/share/{token}")
 def share_meta(token: str, session: Session = Depends(get_session)):
+    # 只读元信息（名称/描述）：不调 LLM、无任何成本，故不做限流。
+    # 限流仅保留在真正消耗资源的 POST /api/share/{token}/chat 与
+    # /api/v1/chat/completions。若此处限流，前端 React StrictMode
+    # 开发模式下 effect 双执行（mount→unmount→remount）会使两次
+    # 请求间隔 <500ms，第二次被 429 拒绝，导致分享页加载失败。
     agent = _get_agent_by_token(session, token)
-    _rate_limit(token)
     return {"name": agent.name, "description": agent.description}
 
 
