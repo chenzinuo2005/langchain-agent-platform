@@ -472,3 +472,84 @@ class TestRefreshDatasetStats:
         refresh_dataset_stats(session, ds.id)
         session.refresh(ds)
         assert ds.doc_count == 2
+
+
+class TestParentChunk:
+    _SENT = "段落一包含第一句与第二句的内容填充，这里继续补充句子内容让段落足够长以便切分出多个子块，末尾再来一句填充让段落超过五十字符。"
+    PARENT_CONTENT = "苹果" + _SENT + "\n\n" + "香蕉" + _SENT + "\n\n" + "樱桃" + _SENT
+    CHILD_CFG = '{"chunk_size": 50, "chunk_overlap": 0, "separators": ["，"], ' \
+                '"parent_chunk": {"enabled": true, "chunk_size": 70, "separators": ["\\n\\n", "\\n"]}}'
+
+    def _seed(self, session, technique="economy", content=PARENT_CONTENT, index_config=CHILD_CFG):
+        ds, doc = _seed(session, technique=technique, content=content)
+        ds.index_config = index_config
+        session.add(ds)
+        session.commit()
+        return ds, doc
+
+    def test_disabled_by_default_all_level1(self, session, fake_embedder):
+        # 默认关闭：单层切分，所有段 level=1、parent_id=None（与现有一致）
+        ds, doc = _seed(session, technique="economy")
+        index_document(session, ds, doc)
+        segs = _segments(session, doc.id)
+        assert len(segs) == 1
+        assert segs[0].level == 1
+        assert segs[0].parent_id is None
+
+    def test_two_level_split_relations(self, session, fake_embedder):
+        ds, doc = self._seed(session, technique="economy")
+        index_document(session, ds, doc)
+        segs = _segments(session, doc.id)
+        parents = [s for s in segs if s.level == 0]
+        children = [s for s in segs if s.level == 1]
+        assert len(parents) == 3
+        assert len(children) == 6
+        parent_ids = {p.id for p in parents}
+        assert all(c.parent_id in parent_ids for c in children)
+        # 父块：position 按父块序号、embedding NULL、无关键词倒排
+        assert [p.position for p in parents] == list(range(len(parents)))
+        assert all(p.embedding is None for p in parents)
+        kw_seg_ids = {
+            r.segment_id
+            for r in session.exec(
+                select(KeywordIndex).where(KeywordIndex.document_id == doc.id)
+            ).all()
+        }
+        assert parent_ids.isdisjoint(kw_seg_ids)
+        # 子块：position 全局序号连续
+        assert [c.position for c in children] == list(range(len(children)))
+        # doc.chunk_count = 子块数；dataset.segment_count = 全量行（含父块）
+        session.refresh(doc)
+        assert doc.chunk_count == len(children)
+        session.refresh(ds)
+        assert ds.segment_count == len(segs) == len(parents) + len(children)
+
+    def test_parent_without_children_skipped(self, session, fake_embedder):
+        # 父块内子块清洗后全为空 → 该父块整体跳过（不产生孤立父行）
+        ds, doc = self._seed(
+            session,
+            content="#\n*\n\n正文段落内容。",
+            index_config='{"chunk_size": 50, "chunk_overlap": 0, "separators": ["，"], '
+                         '"parent_chunk": {"enabled": true, "chunk_size": 70, '
+                         '"separators": ["\\n\\n", "\\n"]}}',
+        )
+        index_document(session, ds, doc)
+        segs = _segments(session, doc.id)
+        parents = [s for s in segs if s.level == 0]
+        assert len(parents) == 1
+        assert parents[0].content == "正文段落内容。"
+        assert len([s for s in segs if s.level == 1]) == 1
+
+    def test_parent_chunk_high_quality_embeds_children_only(self, session, fake_embedder):
+        ds, doc = self._seed(session, technique="high_quality")
+        index_document(session, ds, doc)
+        segs = _segments(session, doc.id)
+        parents = [s for s in segs if s.level == 0]
+        children = [s for s in segs if s.level == 1]
+        assert len(children) == 6
+        assert all(p.embedding is None for p in parents)
+        assert all(c.embedding is not None for c in children)
+        assert len(fake_embedder.calls) == 1
+        assert len(fake_embedder.calls[0]) == len(children)
+        session.refresh(ds)
+        assert ds.embedding_dim == 8

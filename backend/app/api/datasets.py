@@ -5,10 +5,11 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlmodel import Session, delete, func, select
 
 from ..core.exc import exc_message
+from ..core.rag.extractors import extract_text, has_meaningful_text
 from ..core.rag.indexer import index_document, preview_chunks, refresh_dataset_stats
 from ..core.rag.retriever import retrieve as rag_retrieve
 from ..db import engine, get_session
@@ -25,6 +26,7 @@ from ..schemas import (
     RetrieveRequest,
     SegmentHit,
     SegmentListItem,
+    SegmentUpdate,
 )
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -35,7 +37,8 @@ DATA_DIR = Path(os.environ.get("RAG_FILES_DIR") or (Path(__file__).resolve().par
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024   # 20MB
 MAX_TEXT_BYTES = 100 * 1024           # 100KB
 UPLOAD_CHUNK_BYTES = 1024 * 1024      # 分块读缓冲（1MB）
-ALLOWED_EXTS = {".txt", ".md"}
+ALLOWED_EXTS = {".txt", ".md", ".pdf", ".docx", ".pptx", ".xlsx"}
+ALLOWED_EXTS_HINT = "txt/md/pdf/docx/pptx/xlsx"
 
 DEFAULT_INDEX_CONFIG = {
     "chunk_size": 600,
@@ -295,9 +298,13 @@ def list_documents(
 async def upload_document(
     dataset_id: int,
     file: UploadFile = File(...),
+    async_: bool = Query(False, alias="async"),
     session: Session = Depends(get_session),
 ):
-    """multipart 上传 txt/md（≤20MB）。分块读限流 → 先写盘成功再入库 commit → 同步触发索引。"""
+    """multipart 上传 txt/md/pdf/docx/pptx/xlsx（≤20MB）。
+
+    分块读限流 → 先写盘成功再入库 commit → 同步触发索引（async=true 时改为入队后立即返回）。
+    """
     if not session.get(Dataset, dataset_id):
         raise HTTPException(status_code=404, detail="dataset not found")
     filename = Path(file.filename or "").name or "unnamed"
@@ -305,7 +312,7 @@ async def upload_document(
     if ext not in ALLOWED_EXTS:
         raise HTTPException(
             status_code=400,
-            detail=f"仅支持 txt/md 文件，收到「{ext or '(无扩展名)'}」",
+            detail=f"仅支持 {ALLOWED_EXTS_HINT} 文件，收到「{ext or '(无扩展名)'}」",
         )
     # 分块读（1MB），累计计数，超限即 413 并停止，不整文件读入内存
     chunks: list[bytes] = []
@@ -324,11 +331,22 @@ async def upload_document(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"文件读取失败：{exc_message(exc)}")
     raw = b"".join(chunks)
-    # 编码回退：先 utf-8 strict，失败再 gbk（replace 兜底）
-    try:
-        content = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        content = raw.decode("gbk", errors="replace")
+    # P0-5 解析：txt/md 保持 utf-8→gbk 回退；新格式走 extract_text（异常 400 中文）
+    if ext in (".txt", ".md"):
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            content = raw.decode("gbk", errors="replace")
+    else:
+        try:
+            content = extract_text(filename, raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not has_meaningful_text(content):
+            raise HTTPException(
+                status_code=400,
+                detail="疑似扫描件或无文本层，暂不支持 OCR",
+            )
 
     doc = DatasetDocument(
         dataset_id=dataset_id,
@@ -351,6 +369,14 @@ async def upload_document(
         path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"文件保存失败：{exc_message(exc)}")
     session.refresh(doc)
+    if async_:
+        # 异步模式：落库/落盘已完成，仅入队，索引由 worker 后台执行
+        from ..core.tasks import get_worker
+
+        task = get_worker().enqueue(
+            session, "index_doc", {"dataset_id": dataset_id, "doc_id": doc.id}
+        )
+        return {"task_id": task.id, "status": task.status}
     async with _lock_for(dataset_id):
         await asyncio.to_thread(_run_index, dataset_id, doc.id)
     session.refresh(doc)
@@ -361,6 +387,7 @@ async def upload_document(
 async def create_text_document(
     dataset_id: int,
     body: DatasetDocumentTextCreate,
+    async_: bool = Query(False, alias="async"),
     session: Session = Depends(get_session),
 ):
     """JSON 文本创建（content ≤100KB），source_type=text，不落磁盘文件，落库后同步触发索引。"""
@@ -380,6 +407,13 @@ async def create_text_document(
     session.add(doc)
     session.commit()
     session.refresh(doc)
+    if async_:
+        from ..core.tasks import get_worker
+
+        task = get_worker().enqueue(
+            session, "index_doc", {"dataset_id": dataset_id, "doc_id": doc.id}
+        )
+        return {"task_id": task.id, "status": task.status}
     async with _lock_for(dataset_id):
         await asyncio.to_thread(_run_index, dataset_id, doc.id)
     session.refresh(doc)
@@ -464,12 +498,20 @@ def preview_document(
 async def reindex_document(
     dataset_id: int,
     doc_id: int,
+    async_: bool = Query(False, alias="async"),
     session: Session = Depends(get_session),
 ):
-    """重建单文档（同步等待，内部独立 Session）。"""
+    """重建单文档（同步等待，内部独立 Session；async=true 时入队后立即返回）。"""
     doc = session.get(DatasetDocument, doc_id)
     if not doc or doc.dataset_id != dataset_id:
         raise HTTPException(status_code=404, detail="document not found")
+    if async_:
+        from ..core.tasks import get_worker
+
+        task = get_worker().enqueue(
+            session, "index_doc", {"dataset_id": dataset_id, "doc_id": doc_id}
+        )
+        return {"task_id": task.id, "status": task.status}
     async with _lock_for(dataset_id):
         await asyncio.to_thread(_run_index, dataset_id, doc_id)
     session.refresh(doc)
@@ -477,13 +519,24 @@ async def reindex_document(
 
 
 @router.post("/{dataset_id}/reindex")
-async def reindex_dataset(dataset_id: int, session: Session = Depends(get_session)):
-    """全库重建（逐文档同步重建）。"""
+async def reindex_dataset(
+    dataset_id: int,
+    async_: bool = Query(False, alias="async"),
+    session: Session = Depends(get_session),
+):
+    """全库重建（逐文档同步重建；async=true 时入队后立即返回）。"""
     if not session.get(Dataset, dataset_id):
         raise HTTPException(status_code=404, detail="dataset not found")
     doc_ids = session.exec(
         select(DatasetDocument.id).where(DatasetDocument.dataset_id == dataset_id)
     ).all()
+    if async_:
+        from ..core.tasks import get_worker
+
+        task = get_worker().enqueue(
+            session, "index_dataset", {"dataset_id": dataset_id, "doc_ids": doc_ids}
+        )
+        return {"task_id": task.id, "status": task.status}
     async with _lock_for(dataset_id):
         await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
     return {"ok": True, "documents": len(doc_ids)}
@@ -537,6 +590,70 @@ def list_segments(
     return {"total": total, "items": items}
 
 
+@router.patch("/{dataset_id}/segments/{segment_id}")
+async def update_segment(
+    dataset_id: int,
+    segment_id: int,
+    body: SegmentUpdate,
+    session: Session = Depends(get_session),
+):
+    """P1-1 切片启停（锁内更新）。"""
+    if body.enabled is None:
+        raise HTTPException(status_code=400, detail="enabled 不能为空")
+    async with _lock_for(dataset_id):
+        seg = session.get(DocumentSegment, segment_id)
+        if not seg or seg.dataset_id != dataset_id:
+            raise HTTPException(status_code=404, detail="segment not found")
+        seg.enabled = body.enabled
+        session.add(seg)
+        session.commit()
+        session.refresh(seg)
+    return {
+        "id": seg.id,
+        "dataset_id": seg.dataset_id,
+        "document_id": seg.document_id,
+        "enabled": seg.enabled,
+    }
+
+
+@router.delete("/{dataset_id}/segments/{segment_id}")
+async def delete_segment(
+    dataset_id: int,
+    segment_id: int,
+    session: Session = Depends(get_session),
+):
+    """P1-1 删除切片（锁内）：删 segment + 关联 keywordindex 行（含级联子段），
+    重算 doc.chunk_count（子段数）并刷新库统计。"""
+    async with _lock_for(dataset_id):
+        seg = session.get(DocumentSegment, segment_id)
+        if not seg or seg.dataset_id != dataset_id:
+            raise HTTPException(status_code=404, detail="segment not found")
+        doc_id = seg.document_id
+        # 父块被删时其子段一并删除（FK CASCADE 与旧库显式删除都覆盖）
+        ids = [segment_id]
+        ids += [
+            r.id for r in session.exec(
+                select(DocumentSegment.id).where(
+                    DocumentSegment.parent_id == segment_id
+                )
+            ).all()
+        ]
+        session.exec(delete(KeywordIndex).where(KeywordIndex.segment_id.in_(ids)))
+        session.exec(delete(DocumentSegment).where(DocumentSegment.id.in_(ids)))
+        doc = session.get(DatasetDocument, doc_id)
+        if doc:
+            doc.chunk_count = session.exec(
+                select(func.count(DocumentSegment.id)).where(
+                    DocumentSegment.document_id == doc_id,
+                    DocumentSegment.level == 1,
+                )
+            ).one()
+            session.add(doc)
+        session.commit()
+        refresh_dataset_stats(session, dataset_id)
+    return {"ok": True}
+
+
 @router.post("/{dataset_id}/retrieve")
 def dataset_retrieve(
     dataset_id: int,
@@ -564,6 +681,7 @@ def dataset_retrieve(
             if body.score_threshold is not None
             else cfg.get("score_threshold")
         ),
+        "fusion": cfg.get("fusion", "rrf"),   # P0-4 实际生效融合方式
     }
     return RetrieveOut(
         query=body.query,

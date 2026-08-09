@@ -256,10 +256,10 @@ def test_upload_invalid_extension(client):
     ds = _mk_hq_dataset(client)
     resp = client.post(
         f"/api/datasets/{ds['id']}/documents/upload",
-        files={"file": ("a.pdf", b"x", "application/pdf")},
+        files={"file": ("a.exe", b"x", "application/octet-stream")},
     )
     assert resp.status_code == 400
-    assert "txt/md" in resp.json()["detail"]
+    assert "txt/md/pdf/docx/pptx/xlsx" in resp.json()["detail"]
 
 
 def test_upload_too_large(client):
@@ -597,11 +597,16 @@ def test_retrieve_hybrid(client):
 
 def test_retrieve_default_config_used(client):
     ds, a, b = _seed_two_docs(client)
-    # 不传任何参数 → 用库级 retrieve_config（hybrid/top_k=5/score_threshold=0.3）
+    # 不传任何参数 → 用库级 retrieve_config（hybrid/top_k=5/score_threshold=0.3/fusion=rrf）
     resp = client.post(f"/api/datasets/{ds['id']}/retrieve", json={"query": "alpha"})
     assert resp.status_code == 200
     cfg = resp.json()["config_used"]
-    assert cfg == {"search_method": "hybrid", "top_k": 5, "score_threshold": 0.3}
+    assert cfg == {
+        "search_method": "hybrid",
+        "top_k": 5,
+        "score_threshold": 0.3,
+        "fusion": "rrf",
+    }
     assert resp.json()["total"] > 0
     # 显式覆盖
     resp = client.post(
@@ -611,6 +616,21 @@ def test_retrieve_default_config_used(client):
     cfg = resp.json()["config_used"]
     assert cfg["top_k"] == 1 and cfg["search_method"] == "keyword"
     assert resp.json()["total"] == 1
+
+
+def test_retrieve_fusion_minmax_echo(client):
+    ds, a, b = _seed_two_docs(client)
+    # 库级显式 fusion=minmax → config_used 回显 minmax
+    resp = client.patch(f"/api/datasets/{ds['id']}", json={"retrieve_config": {"fusion": "minmax"}})
+    assert resp.status_code == 200
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "alpha 量子计算基础教程", "search_method": "hybrid"},
+    )
+    assert resp.status_code == 200
+    cfg = resp.json()["config_used"]
+    assert cfg["fusion"] == "minmax"
+    assert resp.json()["total"] > 0
 
 
 def test_retrieve_score_threshold(client):
@@ -707,3 +727,199 @@ def test_retrieve_hit_count_increment(client):
             ).all()
         )
         assert total_hits == 2
+
+
+# ---------------------------------------------------------------------------
+# P1-1 chunk 级管理（启停 / 删除）
+# ---------------------------------------------------------------------------
+def _first_segment(dataset_id: int, document_id: int) -> DocumentSegment:
+    with Session(engine) as session:
+        return session.exec(
+            select(DocumentSegment).where(
+                DocumentSegment.dataset_id == dataset_id,
+                DocumentSegment.document_id == document_id,
+            )
+        ).first()
+
+
+def test_patch_segment_enable_disable(client):
+    ds = _mk_hq_dataset(client)
+    a = upload_text_doc(client, ds["id"], DOC_A, name="a.txt")
+    seg = _first_segment(ds["id"], a["id"])
+    # 停用 → keyword / vector 检索均不返回
+    resp = client.patch(f"/api/datasets/{ds['id']}/segments/{seg.id}", json={"enabled": False})
+    assert resp.status_code == 200
+    assert resp.json() == {"id": seg.id, "dataset_id": ds["id"],
+                           "document_id": a["id"], "enabled": False}
+    for method in ("keyword", "vector"):
+        resp = client.post(
+            f"/api/datasets/{ds['id']}/retrieve",
+            json={"query": "alpha 量子计算", "search_method": method},
+        )
+        assert resp.status_code == 200
+        assert all(h["segment_id"] != seg.id for h in resp.json()["hits"])
+    # 重新启用 → 恢复检索
+    resp = client.patch(f"/api/datasets/{ds['id']}/segments/{seg.id}", json={"enabled": True})
+    assert resp.status_code == 200
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "alpha", "search_method": "keyword"},
+    )
+    assert any(h["segment_id"] == seg.id for h in resp.json()["hits"])
+
+
+def test_patch_segment_404_and_validation(client):
+    ds = _mk_hq_dataset(client)
+    ds2 = _mk_hq_dataset(client)
+    a = upload_text_doc(client, ds["id"], DOC_A, name="a.txt")
+    seg = _first_segment(ds["id"], a["id"])
+    # 跨库 404
+    resp = client.patch(f"/api/datasets/{ds2['id']}/segments/{seg.id}", json={"enabled": False})
+    assert resp.status_code == 404
+    # 不存在 404
+    assert client.patch(f"/api/datasets/{ds['id']}/segments/999999",
+                        json={"enabled": False}).status_code == 404
+    # enabled 必填
+    resp = client.patch(f"/api/datasets/{ds['id']}/segments/{seg.id}", json={})
+    assert resp.status_code == 400
+    assert "enabled" in resp.json()["detail"]
+
+
+def test_delete_segment_recomputes_stats(client):
+    ds = _mk_hq_dataset(client)
+    long_content = "。".join(f"第{i}段内容介绍量子检索技术要点。" for i in range(60))
+    a = upload_text_doc(client, ds["id"], long_content, name="a.txt")
+    segs = _db_segments(ds["id"], a["id"])
+    assert len(segs) == a["chunk_count"] > 1
+    target = segs[1]
+    with Session(engine) as session:
+        assert session.exec(
+            select(KeywordIndex).where(KeywordIndex.segment_id == target.id)
+        ).all()
+    resp = client.delete(f"/api/datasets/{ds['id']}/segments/{target.id}")
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+    with Session(engine) as session:
+        assert session.get(DocumentSegment, target.id) is None
+        assert not session.exec(
+            select(KeywordIndex).where(KeywordIndex.segment_id == target.id)
+        ).all()
+        doc = session.get(DatasetDocument, a["id"])
+        assert doc.chunk_count == len(segs) - 1
+    item = client.get(f"/api/datasets/{ds['id']}").json()
+    assert item["segment_count"] == len(segs) - 1
+    # 删除后剩余段仍可检索
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "量子检索技术", "search_method": "keyword"},
+    )
+    assert resp.json()["total"] > 0
+
+
+def test_delete_segment_404(client):
+    ds = _mk_hq_dataset(client)
+    assert client.delete(f"/api/datasets/{ds['id']}/segments/999999").status_code == 404
+    ds2 = _mk_hq_dataset(client)
+    a = upload_text_doc(client, ds2["id"], DOC_A, name="a.txt")
+    seg = _first_segment(ds2["id"], a["id"])
+    assert client.delete(f"/api/datasets/{ds['id']}/segments/{seg.id}").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# P0-5 多格式解析（docx / pdf 真实字节）
+# ---------------------------------------------------------------------------
+def _make_docx_bytes() -> bytes:
+    """python-docx 内存构造真实 docx 字节。"""
+    from io import BytesIO
+
+    from docx import Document
+
+    bio = BytesIO()
+    doc = Document()
+    doc.add_paragraph("python-docx 生成的第一段正文")
+    doc.add_paragraph("包含 docx关键词 的第二段")
+    doc.save(bio)
+    return bio.getvalue()
+
+
+def _make_pdf_bytes(text: str) -> bytes:
+    """手写最小合法 PDF（含文本对象），pypdf 可提取 text。"""
+    content = f"BT /F1 24 Tf 72 720 Td ({text}) Tj ET".encode("ascii")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref_pos = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF").encode()
+    return bytes(out)
+
+
+def test_upload_docx_parsed_and_indexed(client):
+    ds = _mk_hq_dataset(client)
+    raw = _make_docx_bytes()
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload",
+        files={"file": ("a.docx", raw,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert resp.status_code == 200, resp.text
+    doc = resp.json()
+    assert doc["status"] == "ready"
+    assert doc["size_bytes"] == len(raw)
+    assert (FILES_ROOT / str(ds["id"]) / f"{doc['id']}_a.docx").is_file()
+    detail = client.get(f"/api/datasets/{ds['id']}/documents/{doc['id']}").json()
+    assert "python-docx 生成的第一段正文" in detail["content"]
+    assert "docx关键词" in detail["content"]
+    # 解析文本可检索
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "docx关键词", "search_method": "keyword"},
+    )
+    assert resp.json()["total"] > 0
+
+
+def test_upload_pdf_parsed_and_indexed(client):
+    ds = _mk_hq_dataset(client)
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload",
+        files={"file": ("a.pdf", _make_pdf_bytes("hello pdf extract"), "application/pdf")},
+    )
+    assert resp.status_code == 200, resp.text
+    doc = resp.json()
+    assert doc["status"] == "ready"
+    detail = client.get(f"/api/datasets/{ds['id']}/documents/{doc['id']}").json()
+    assert "hello pdf extract" in detail["content"]
+
+
+def test_upload_empty_pdf_400(client):
+    ds = _mk_hq_dataset(client)
+    # 空白页 PDF（无可提取文本）→ 400 扫描件提示
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload",
+        files={"file": ("blank.pdf", _make_pdf_bytes(""), "application/pdf")},
+    )
+    assert resp.status_code == 400
+    assert "扫描件或无文本层" in resp.json()["detail"]
+
+
+def test_upload_corrupt_docx_400(client):
+    ds = _mk_hq_dataset(client)
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload",
+        files={"file": ("bad.docx", b"not a real docx", "application/octet-stream")},
+    )
+    assert resp.status_code == 400
+    assert "文件解析失败" in resp.json()["detail"]

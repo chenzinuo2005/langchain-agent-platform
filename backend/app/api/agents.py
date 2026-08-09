@@ -1,4 +1,5 @@
 import json
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select
@@ -123,6 +124,40 @@ def delete_agent(agent_id: int, session: Session = Depends(get_session)):
     session.delete(row)
     session.commit()
     return {"ok": True}
+
+
+@router.post("/{agent_id}/publish")
+def publish_agent(agent_id: int, session: Session = Depends(get_session)):
+    """发布：校验 provider 存在且启用，生成 share_token 并返回分享链接。"""
+    row = session.get(Agent, agent_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="agent not found")
+    provider = session.get(Provider, row.provider_id)
+    if not provider:
+        raise HTTPException(status_code=400, detail="该 Agent 未配置有效模型供应商")
+    if not provider.enabled:
+        raise HTTPException(
+            status_code=400,
+            detail=f"provider「{provider.name}」已禁用，请先启用",
+        )
+    row.published = True
+    if not row.share_token:
+        row.share_token = uuid.uuid4().hex
+    session.add(row)
+    session.commit()
+    return {"published": True, "share_url": f"/share/{row.share_token}"}
+
+
+@router.post("/{agent_id}/unpublish")
+def unpublish_agent(agent_id: int, session: Session = Depends(get_session)):
+    row = session.get(Agent, agent_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="agent not found")
+    row.published = False
+    row.share_token = None
+    session.add(row)
+    session.commit()
+    return {"published": False}
 
 
 @router.post("/{agent_id}/test")

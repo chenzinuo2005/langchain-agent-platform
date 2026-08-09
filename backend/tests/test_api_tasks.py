@@ -1,0 +1,258 @@
+"""/api/tasks 端点 + 任务队列 worker 集成测试。
+
+说明：本轮 tasks 路由未挂载到 main.py（第 3 轮挂载），本文件在测试进程内
+额外 include 一次，仅影响测试会话（新增前缀 /api/tasks 无冲突）。
+"""
+import asyncio
+import json
+import time
+
+import pytest
+from sqlalchemy import text
+from sqlmodel import Session
+
+from conftest import create_text_doc, make_dataset, make_provider, upload_text_doc
+from app.core.tasks import TaskWorker
+from app.db import engine
+from app.main import app
+from app.models import Dataset, DatasetDocument, Provider, Task
+
+# 测试专用：挂载本轮未接入 main.py 的 tasks 路由
+from app.api.tasks import router as tasks_router
+
+app.include_router(tasks_router)
+
+DOC_A = (
+    "alpha 量子计算基础教程。"
+    "第一段介绍量子比特与叠加态原理。"
+    "第二段讲解量子门操作。"
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_tasks():
+    """task 表不在 conftest 的 clean_db 清单内，本模块自清理（防跨用例残留）。"""
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM task"))
+    yield
+
+
+def _wait_task(task_id: int, timeout: float = 8.0) -> Task:
+    """轮询 DB 直到任务进入终态（worker 在 TestClient portal 事件循环后台执行）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with Session(engine) as session:
+            task = session.get(Task, task_id)
+            if task and task.status in ("succeeded", "failed"):
+                return task
+        time.sleep(0.05)
+    raise AssertionError(f"task {task_id} 未在 {timeout}s 内完成，请检查 worker 是否运行")
+
+
+# ---------------------------------------------------------------------------
+# 端点：详情 / 列表
+# ---------------------------------------------------------------------------
+def _mk_economy_dataset(client):
+    provider = make_provider(client)
+    return make_dataset(client, provider_id=provider["id"], indexing_technique="economy")
+
+
+def test_get_task_detail_and_404(client):
+    ds = _mk_economy_dataset(client)
+    assert client.get("/api/tasks/999999").status_code == 404
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload?async=true",
+        files={"file": ("a.txt", DOC_A.encode("utf-8"), "text/plain")},
+    )
+    assert resp.status_code == 200
+    task_id = resp.json()["task_id"]
+    task = _wait_task(task_id)
+    assert task.status == "succeeded"
+    resp = client.get(f"/api/tasks/{task_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["id"] == task_id
+    assert body["type"] == "index_doc"
+    assert body["status"] == "succeeded"
+    assert body["error"] == ""
+    doc_id = client.get(f"/api/datasets/{ds['id']}/documents").json()[0]["id"]
+    assert json.loads(body["payload_json"])["doc_id"] == doc_id
+    assert body["result_json"]
+    assert body["created_at"]
+    assert body["started_at"] and body["finished_at"]
+    # 列表端点返回同形状
+    resp = client.get("/api/tasks")
+    assert resp.status_code == 200
+    assert any(t["id"] == task_id for t in resp.json())
+
+
+def test_list_tasks_filter_and_limit(client):
+    with Session(engine) as session:
+        t1 = Task(type="index_doc", status="succeeded", payload_json="{}", result_json="{}")
+        t2 = Task(type="index_dataset", status="failed", payload_json="{}", error="boom")
+        t3 = Task(type="eval_run", status="succeeded", payload_json="{}", result_json="{}")
+        session.add_all([t1, t2, t3])
+        session.commit()
+        session.refresh(t1)
+        session.refresh(t2)
+        ids = [t1.id, t2.id, t3.id]
+    resp = client.get("/api/tasks")
+    rows = resp.json()
+    assert [r["id"] for r in rows] == [ids[2], ids[1], ids[0]]   # 最新在前
+    # status 过滤
+    resp = client.get("/api/tasks", params={"status": "failed"})
+    assert [r["id"] for r in resp.json()] == [ids[1]]
+    assert resp.json()[0]["error"] == "boom"
+    # limit
+    resp = client.get("/api/tasks", params={"limit": 2})
+    assert len(resp.json()) == 2
+    # limit 越界收敛
+    assert len(client.get("/api/tasks", params={"limit": 9999}).json()) == 3
+    assert len(client.get("/api/tasks", params={"limit": 0}).json()) == 1
+
+
+# ---------------------------------------------------------------------------
+# 异步 enqueue → worker 执行（轮询 DB 状态）
+# ---------------------------------------------------------------------------
+def test_async_upload_enqueues_then_indexes(client):
+    ds = _mk_economy_dataset(client)
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload?async=true",
+        files={"file": ("a.txt", DOC_A.encode("utf-8"), "text/plain")},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body) == {"task_id", "status"}
+    assert body["status"] == "pending"
+    task = _wait_task(body["task_id"])
+    assert task.status == "succeeded"
+    assert json.loads(task.result_json)["indexed"] is True
+    # 文档已由 worker 完成索引
+    rows = client.get(f"/api/datasets/{ds['id']}/documents").json()
+    assert len(rows) == 1
+    assert rows[0]["status"] == "ready"
+    assert rows[0]["chunk_count"] > 0
+    # 检索可用
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "alpha", "search_method": "keyword"},
+    )
+    assert resp.json()["total"] > 0
+
+
+def test_async_text_create_and_reindex(client):
+    ds = _mk_economy_dataset(client)
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/text?async=true",
+        json={"content": DOC_A},
+    )
+    assert resp.status_code == 200
+    task_id = resp.json()["task_id"]
+    assert _wait_task(task_id).status == "succeeded"
+    rows = client.get(f"/api/datasets/{ds['id']}/documents").json()
+    assert len(rows) == 1 and rows[0]["status"] == "ready"
+    # 异步重载单文档（改内容后 reindex?async=true）
+    resp = client.post(f"/api/datasets/{ds['id']}/documents/{rows[0]['id']}/reindex?async=true")
+    assert resp.status_code == 200
+    task_id = resp.json()["task_id"]
+    assert _wait_task(task_id).status == "succeeded"
+    # 全库重建异步
+    resp = client.post(f"/api/datasets/{ds['id']}/reindex?async=true")
+    assert resp.status_code == 200
+    task_id = resp.json()["task_id"]
+    task = _wait_task(task_id)
+    assert task.status == "succeeded"
+    assert json.loads(task.result_json)["documents"] == 1
+
+
+def test_async_reindex_missing_doc_404(client):
+    ds = _mk_economy_dataset(client)
+    assert client.post(f"/api/datasets/{ds['id']}/documents/999/reindex?async=true").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# worker 单测（asyncio 独立事件循环）
+# ---------------------------------------------------------------------------
+def test_worker_runs_index_doc_task():
+    with Session(engine) as session:
+        provider = Provider(name="p", base_url="http://b", api_key="k", model_name="m")
+        session.add(provider)
+        session.commit()
+        session.refresh(provider)
+        ds = Dataset(name="ds", indexing_technique="economy", provider_id=provider.id)
+        session.add(ds)
+        session.commit()
+        session.refresh(ds)
+        doc = DatasetDocument(dataset_id=ds.id, name="d.txt",
+                              content="人工智能 深度学习 测试内容", status="pending")
+        session.add(doc)
+        session.commit()
+        session.refresh(doc)
+        task = Task(type="index_doc", status="pending",
+                    payload_json=json.dumps({"dataset_id": ds.id, "doc_id": doc.id}))
+        session.add(task)
+        session.commit()
+        session.refresh(task)
+        tid, ds_id, doc_id = task.id, ds.id, doc.id
+
+    async def run():
+        worker = TaskWorker()
+        worker._queue = asyncio.Queue()
+        await worker._run_task(tid)
+
+    asyncio.run(run())
+    with Session(engine) as session:
+        t = session.get(Task, tid)
+        assert t.status == "succeeded"
+        assert json.loads(t.result_json)["doc_id"] == doc_id
+        d = session.get(DatasetDocument, doc_id)
+        assert d.status == "ready"
+        assert d.chunk_count > 0
+        assert session.get(Dataset, ds_id).status == "ready"
+
+
+def test_worker_marks_bad_payload_failed():
+    with Session(engine) as session:
+        task = Task(type="index_doc", status="pending", payload_json='{"dataset_id": null}')
+        session.add(task)
+        session.commit()
+        session.refresh(task)
+        tid = task.id
+
+    async def run():
+        worker = TaskWorker()
+        worker._queue = asyncio.Queue()
+        await worker._run_task(tid)
+
+    asyncio.run(run())
+    with Session(engine) as session:
+        t = session.get(Task, tid)
+        assert t.status == "failed"
+        assert t.error
+        assert t.finished_at is not None
+
+
+def test_cleanup_leftover_tasks_on_start():
+    with Session(engine) as session:
+        t1 = Task(type="index_doc", status="pending", payload_json="{}")
+        t2 = Task(type="eval_run", status="running", payload_json="{}")
+        t3 = Task(type="index_doc", status="succeeded", payload_json="{}")
+        session.add_all([t1, t2, t3])
+        session.commit()
+        ids = [t1.id, t2.id, t3.id]
+
+    TaskWorker()._cleanup_leftover()   # 同步方法，无需事件循环
+    with Session(engine) as session:
+        assert session.get(Task, ids[0]).status == "failed"
+        assert session.get(Task, ids[1]).status == "failed"
+        assert session.get(Task, ids[2]).status == "succeeded"
+        assert session.get(Task, ids[0]).error == "服务重启中断"
+
+
+def test_enqueue_without_loop_marks_failed():
+    """同步上下文（无事件循环）入队 → 置 failed，不阻塞调用方。"""
+    worker = TaskWorker()
+    with Session(engine) as session:
+        task = worker.enqueue(session, "index_doc", {"dataset_id": 1, "doc_id": 1})
+        assert task.status == "failed"
+        assert "未启动" in task.error

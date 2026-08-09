@@ -1,4 +1,5 @@
 """会话 checkpointer 单例（AsyncSqliteSaver，checkpoint 表与业务表同库）。"""
+import asyncio
 import logging
 import re
 import threading
@@ -9,6 +10,7 @@ from app.db import DATABASE_URL
 logger = logging.getLogger(__name__)
 
 _saver = None
+_saver_loop = None
 _saver_lock = threading.Lock()
 
 
@@ -45,16 +47,28 @@ async def get_saver() -> "AsyncSqliteSaver":
     lru_cache 不支持 async，故用模块级 _saver + _saver_lock（async 环境单 worker 足够）。
     from_conn_string 返回 async context manager，需 async with 打开后才是可用实例。
     """
-    global _saver
-    if _saver is not None:
+    global _saver, _saver_loop
+    loop = asyncio.get_running_loop()
+    if _saver is not None and _saver_loop is loop:
         return _saver
     with _saver_lock:
-        if _saver is not None:
+        loop = asyncio.get_running_loop()
+        if _saver is not None and _saver_loop is loop:
             return _saver
+        import aiosqlite
         from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-        async with AsyncSqliteSaver.from_conn_string(_resolve_sqlite_path(DATABASE_URL)) as saver:
-            await saver.setup()
-            _saver = saver
+        # 注意：from_conn_string 的 async with 退出会关闭底层连接，直接存其实例
+        # 会导致 "no active connection"；手动连接并保持打开（单 worker 下与 engine 同生命周期）。
+        # aiosqlite 的 worker 线程默认非 daemon，长驻连接会在进程退出时阻塞解释器，
+        # 因此在首次 await 前把线程标记为 daemon。
+        # saver 内部持有 asyncio.Lock 与 aiosqlite future，绑定创建时的事件循环；
+        # 事件循环变化（如测试每用例新建 loop）时按循环重建实例。
+        conn = aiosqlite.connect(_resolve_sqlite_path(DATABASE_URL), timeout=30)
+        conn._thread.daemon = True
+        saver = AsyncSqliteSaver(conn)
+        await saver.setup()
+        _saver = saver
+        _saver_loop = loop
         logger.info("checkpointer 已初始化: %s", _resolve_sqlite_path(DATABASE_URL))
     return _saver

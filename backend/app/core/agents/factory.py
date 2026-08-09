@@ -108,14 +108,16 @@ def build_agent(
     max_iterations: int = 10,
     max_steps: int = 6,
     max_revisions: int = 2,
+    checkpointer=None,
 ):
+    """checkpointer 传入时按会话持久化编译（P0-1）；不传保持原有无状态行为。"""
     if mode == "tool_calling":
-        return _build_tool_calling(llm, tools, system_prompt, max_iterations)
+        return _build_tool_calling(llm, tools, system_prompt, max_iterations, checkpointer)
     if mode == "react":
-        return _build_react(llm, tools, system_prompt)
+        return _build_react(llm, tools, system_prompt, checkpointer)
     if mode == "plan_execute":
         return _build_plan_execute(
-            llm, tools, system_prompt, max_steps, max_revisions, max_iterations
+            llm, tools, system_prompt, max_steps, max_revisions, max_iterations, checkpointer
         )
     raise ValueError(f"unknown reasoning mode: {mode}")
 
@@ -136,7 +138,7 @@ def agent_config(max_iterations: int) -> dict:
     return {"recursion_limit": max_iterations * 3 + 10}
 
 
-def _build_tool_calling(llm, tools, system_prompt, max_iterations):
+def _build_tool_calling(llm, tools, system_prompt, max_iterations, checkpointer=None):
     tools_llm = llm.bind_tools(tools)
 
     async def agent_node(state: AgentState):
@@ -150,15 +152,16 @@ def _build_tool_calling(llm, tools, system_prompt, max_iterations):
     graph.add_edge(START, "agent")
     graph.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: END})
     graph.add_edge("tools", "agent")
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
-def _build_react(llm, tools, system_prompt):
-    return create_agent(llm, tools, system_prompt=system_prompt)
+def _build_react(llm, tools, system_prompt, checkpointer=None):
+    return create_agent(llm, tools, system_prompt=system_prompt, checkpointer=checkpointer)
 
 
 def _build_plan_execute(
-    llm, tools, system_prompt, max_steps=6, max_revisions=2, max_iterations=10
+    llm, tools, system_prompt, max_steps=6, max_revisions=2, max_iterations=10,
+    checkpointer=None,
 ):
     executor = create_agent(llm, tools, system_prompt=system_prompt)
 
@@ -292,4 +295,4 @@ def _build_plan_execute(
     builder.add_conditional_edges(
         "replan", lambda s: END if "response" in s else "executor"
     )
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)

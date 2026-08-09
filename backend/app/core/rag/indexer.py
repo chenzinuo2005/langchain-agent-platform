@@ -40,6 +40,16 @@ def _index_config(dataset: Dataset) -> dict:
     }
 
 
+def _parent_chunk_config(dataset: Dataset) -> dict:
+    """P1-2 父块配置：index_config.parent_chunk（默认关闭，保证既有行为不变）。"""
+    cfg = (json.loads(dataset.index_config or "{}").get("parent_chunk") or {})
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "chunk_size": int(cfg.get("chunk_size", 1200)),
+        "separators": cfg.get("separators") or ["\n\n", "\n"],
+    }
+
+
 def _embed_chunks(
     session: Session,
     dataset: Dataset,
@@ -79,51 +89,139 @@ def _embed_chunks(
     return blobs
 
 
+def _split_doc_segments(
+    session: Session,
+    doc: DatasetDocument,
+    cfg: dict,
+    parent_cfg: dict,
+) -> tuple[list[DocumentSegment], int]:
+    """切分文档为 segment 行。返回 (全部行[父块在前], 子块数)。
+
+    - parent_chunk 关闭：单层，全部段 level=1、parent_id=None（与现有一致）；
+    - parent_chunk 开启：两级切分——父块按父级 chunk_size/overlap=0/段落级 separators 切，
+      每父块内再按库级配置切子块（父块无有效内容则整体跳过）。
+      父块行 level=0、embedding NULL、不写关键词、doc_hash 照算、position=父块序号；
+      子块行 level=1、parent_id=父块行 id、position=全局序号。
+    """
+    rows: list[DocumentSegment] = []
+    if not parent_cfg["enabled"]:
+        chunks = split_text(
+            doc.content,
+            chunk_size=cfg["chunk_size"],
+            chunk_overlap=cfg["chunk_overlap"],
+            separators=cfg["separators"],
+        )
+        for i, text in enumerate(chunks):
+            text = clean_text(text)
+            if not text:
+                continue
+            rows.append(
+                DocumentSegment(
+                    dataset_id=doc.dataset_id,
+                    document_id=doc.id,
+                    index_node_id=str(uuid.uuid4()),
+                    doc_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    content=text,
+                    position=i,
+                    token_count=estimate_tokens(text),
+                    level=1,
+                    parent_id=None,
+                )
+            )
+        return rows, len(rows)
+
+    # 父块 → 子块两级切分；父块无有效子块则整块跳过
+    pairs: list[tuple[str, list[str]]] = []
+    parent_chunks = split_text(
+        doc.content,
+        chunk_size=parent_cfg["chunk_size"],
+        chunk_overlap=0,
+        separators=parent_cfg["separators"],
+    )
+    for ptext in parent_chunks:
+        ptext = clean_text(ptext)
+        if not ptext:
+            continue
+        children = [
+            c for c in (clean_text(c) for c in split_text(
+                ptext,
+                chunk_size=cfg["chunk_size"],
+                chunk_overlap=cfg["chunk_overlap"],
+                separators=cfg["separators"],
+            )) if c
+        ]
+        if not children:
+            continue
+        pairs.append((ptext, children))
+    if not pairs:
+        return [], 0
+
+    parents = [
+        DocumentSegment(
+            dataset_id=doc.dataset_id,
+            document_id=doc.id,
+            index_node_id=str(uuid.uuid4()),
+            doc_hash=hashlib.sha256(ptext.encode("utf-8")).hexdigest(),
+            content=ptext,
+            position=pi,
+            token_count=estimate_tokens(ptext),
+            level=0,
+            parent_id=None,
+        )
+        for pi, (ptext, _) in enumerate(pairs)
+    ]
+    session.add_all(parents)
+    session.flush()   # 先取父块 id，子块才能挂 parent_id
+    rows.extend(parents)
+    child_count = 0
+    for parent, (_, children) in zip(parents, pairs):
+        for ctext in children:
+            rows.append(
+                DocumentSegment(
+                    dataset_id=doc.dataset_id,
+                    document_id=doc.id,
+                    index_node_id=str(uuid.uuid4()),
+                    doc_hash=hashlib.sha256(ctext.encode("utf-8")).hexdigest(),
+                    content=ctext,
+                    position=child_count,
+                    token_count=estimate_tokens(ctext),
+                    level=1,
+                    parent_id=parent.id,
+                )
+            )
+            child_count += 1
+    return rows, child_count
+
+
 def _do_index(session: Session, dataset: Dataset, doc: DatasetDocument) -> int:
     cfg = _index_config(dataset)
-    chunks = split_text(
-        doc.content,
-        chunk_size=cfg["chunk_size"],
-        chunk_overlap=cfg["chunk_overlap"],
-        separators=cfg["separators"],
-    )
-    if not chunks:
-        raise RuntimeError("文档内容为空，无法切分")
-    segments = []
-    for i, text in enumerate(chunks):
-        text = clean_text(text)
-        if not text:
-            continue
-        segments.append(
-            DocumentSegment(
-                dataset_id=dataset.id,
-                document_id=doc.id,
-                index_node_id=str(uuid.uuid4()),
-                doc_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                content=text,
-                position=i,
-                token_count=estimate_tokens(text),
-            )
-        )
-    if not segments:
-        raise RuntimeError("文档内容为空，无法切分")
-
-    # 1. embedding 网络调用（事务外，失败则整文档失败；economy 库跳过）
-    blobs = None
-    if dataset.indexing_technique == "high_quality":
-        blobs = _embed_chunks(session, dataset, segments)
-
-    # 2. 原子替换：单事务 DELETE → INSERT segments → 关键词/embedding → commit
+    parent_cfg = _parent_chunk_config(dataset)
+    # 先清旧数据（同一事务内，失败回滚可恢复旧索引），再切分新行
     session.exec(delete(DocumentSegment).where(DocumentSegment.document_id == doc.id))
     session.exec(delete(KeywordIndex).where(KeywordIndex.document_id == doc.id))
-    session.add_all(segments)
     session.flush()
-    for seg, blob in zip(segments, blobs or [None] * len(segments)):
-        seg.embedding = blob
+    rows, child_count = _split_doc_segments(session, doc, cfg, parent_cfg)
+    if not rows:
+        raise RuntimeError("文档内容为空，无法切分")
+
+    # 1. embedding 网络调用（事务外，失败则整文档失败；economy 库跳过；父块不参与）
+    blobs = None
+    if dataset.indexing_technique == "high_quality":
+        children = [s for s in rows if s.level == 1]
+        if children:
+            blobs = _embed_chunks(session, dataset, children)
+
+    # 2. 原子替换：INSERT segments → 关键词/embedding → commit
+    session.add_all(rows)
+    session.flush()
+    child_rows = [s for s in rows if s.level == 1]
+    blob_by_id = dict(zip((s.id for s in child_rows), blobs or [None] * len(child_rows)))
+    for seg in child_rows:
+        seg.embedding = blob_by_id.get(seg.id)
         index_segment_keywords(session, seg, dataset.id, doc.id)
     session.add(dataset)   # embedding_dim 可能已回填
     session.commit()
-    return len(segments)
+    return child_count
 
 
 def index_document(session: Session, dataset: Dataset, doc: DatasetDocument) -> None:

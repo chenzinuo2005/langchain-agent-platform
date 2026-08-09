@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
-from .api import agents, chat, datasets, providers, tools, workflows
+from .api import agents, chat, conversations, datasets, providers, share, tools, workflows
 from .db import init_db
 
 logger = logging.getLogger("app")
@@ -49,3 +49,5 @@ app.include_router(agents.router)
 app.include_router(datasets.router)
 app.include_router(chat.router)
 app.include_router(workflows.router)
+app.include_router(conversations.router)
+app.include_router(share.router)

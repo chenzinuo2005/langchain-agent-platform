@@ -106,15 +106,17 @@ def _seed_basic(session, include_disabled=False):
 
 
 def _expected_keyword_scores(session, ds, query):
-    """按与实现相同的方式计算期望 BM25 分数（复刻 _keyword_scores 逻辑）。"""
+    """按与实现相同的方式计算期望 BM25 分数（复刻 _keyword_scores 逻辑，含段表 join + enabled 过滤）。"""
     keywords = extract_keywords(query, top_k=20)
     rows = session.exec(
         select(KeywordIndex.segment_id, KeywordIndex.keyword, KeywordIndex.tf)
         .join(DatasetDocument, DatasetDocument.id == KeywordIndex.document_id)
+        .join(DocumentSegment, DocumentSegment.id == KeywordIndex.segment_id)
         .where(
             KeywordIndex.dataset_id == ds.id,
             KeywordIndex.keyword.in_(keywords),
             DatasetDocument.enabled.is_(True),
+            DocumentSegment.enabled.is_(True),
         )
     ).all()
     seg_keywords: dict[int, dict[str, int]] = {}
@@ -180,23 +182,39 @@ class TestRetrieveKeyword:
         result = retriever.retrieve(session, ds, QUERY, search_method="keyword")
         assert len(result) == 1
 
-    def test_missing_segment_token_count_default(self, session, fake_embedder):
+    def test_orphan_keyword_rows_excluded_by_join(self, session, fake_embedder):
         ds = _make_dataset(session)
         doc = DatasetDocument(dataset_id=ds.id, name="d", content="x")
         session.add(doc)
         session.commit()
         session.refresh(doc)
         seg = _make_segment(session, ds, doc, SHORT)
-        # 构造指向不存在 segment 的倒排行（seg_len 查不到 → token_count 兜底 0）
+        # 指向不存在 segment 的孤儿倒排行（join 段表后被过滤，不再参与打分）
         session.add(KeywordIndex(dataset_id=ds.id, document_id=doc.id,
                                  segment_id=999999, keyword="人工智能", tf=1))
         session.commit()
         scores = retriever._keyword_scores(session, ds, QUERY, top_k=10)
-        assert 999999 in scores
+        assert 999999 not in scores
         assert seg.id in scores
-        # 主检索路径：rows 查不到该 segment → 不返回
         result = retriever.retrieve(session, ds, QUERY, search_method="keyword")
         assert seg.id in {r["segment_id"] for r in result}
+
+    def test_disabled_segment_excluded_keyword(self, session, fake_embedder):
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        seg_b.enabled = False
+        session.add(seg_b)
+        session.commit()
+        result = retriever.retrieve(session, ds, QUERY, search_method="keyword")
+        assert seg_a.id in {r["segment_id"] for r in result}
+        assert seg_b.id not in {r["segment_id"] for r in result}
+
+    def test_disabled_segment_excluded_vector(self, session, fake_embedder):
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        seg_b.enabled = False
+        session.add(seg_b)
+        session.commit()
+        result = retriever.retrieve(session, ds, QUERY, search_method="vector")
+        assert [r["segment_id"] for r in result] == [seg_a.id]
 
 
 class TestRetrieveVector:
@@ -248,12 +266,39 @@ class TestRetrieveVector:
 
 
 class TestHybridScores:
-    def test_both_routes_fusion_0505(self):
+    def test_both_routes_fusion_0505_minmax(self):
         v = {1: 1.0, 2: 0.5}
         k = {2: 1.0, 3: 0.5}
-        out = retriever._hybrid_scores(v, k)
+        out = retriever._hybrid_scores(v, k, method="minmax")
         # v 归一化 {1:1, 2:0}；k 归一化 {2:1, 3:0}；融合 = 0.5 每路
         assert out == {1: 0.5, 2: 0.5, 3: 0.0}
+
+    def test_rrf_ranks_union(self):
+        # v 排名 {1:1, 2:2}，k 排名 {2:1, 3:2} → 贡献 1/(60+rank)：
+        # sid1 = 1/61（v1），sid2 = 1/62 + 1/61（v2+k1），sid3 = 1/62（k2）
+        v = {1: 1.0, 2: 0.5}
+        k = {2: 1.0, 3: 0.5}
+        out = retriever._rrf_scores(v, k)
+        assert set(out) == {1, 2, 3}
+        assert out[1] == pytest.approx(1.0 / 61)
+        assert out[2] == pytest.approx(1.0 / 61 + 1.0 / 62)
+        assert out[3] == pytest.approx(1.0 / 62)
+        assert out[2] == max(out.values())
+        assert out[1] > out[3]
+        hybrid = retriever._hybrid_scores(v, k)   # 默认 rrf（归一化后）
+        assert hybrid[2] == max(hybrid.values())
+        assert hybrid[1] > hybrid[3]
+
+    def test_rrf_scales_insensitive(self):
+        # 两路分数差 100 倍，仍按 rank 融合（排名不变 → 融合结果不变）
+        v1, k1 = {1: 1.0, 2: 0.5}, {2: 1.0, 3: 0.5}
+        v2, k2 = {1: 100.0, 2: 50.0}, {2: 100.0, 3: 50.0}
+        assert retriever._rrf_scores(v1, k1) == retriever._rrf_scores(v2, k2)
+
+    def test_rrf_one_route_empty_union(self):
+        # 单路有结果 → 直接透传原始分（不做 RRF）
+        out = retriever._rrf_scores({1: 0.7, 2: 0.3}, {})
+        assert out == {1: 1.0 / 61, 2: 1.0 / 62}
 
     def test_vector_only_raw(self):
         assert retriever._hybrid_scores({1: 0.7, 2: 0.3}, {}) == {1: 0.7, 2: 0.3}
@@ -265,18 +310,31 @@ class TestHybridScores:
         assert retriever._hybrid_scores({}, {}) == {}
 
     def test_single_score_each_side_fusion(self):
-        # 单元素时 min-max 无区间 → 归一化全 1.0
+        # 双路都有结果（单元素）→ rrf 归一化后全 1.0
         out = retriever._hybrid_scores({1: 0.4}, {1: 0.8})
         assert out == {1: 1.0}
 
 
 class TestRetrieveHybrid:
-    def test_fusion_cross_blend(self, session, fake_embedder):
-        # seg_a：向量胜（1.0）但关键词负（长文）；seg_b：向量负但关键词胜（短文）
+    def test_fusion_cross_blend_minmax(self, session, fake_embedder):
+        # 显式 fusion="minmax"：seg_a 向量胜（1.0）但关键词负（长文）；seg_b 反之 → 各 0.5
         ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = '{"fusion": "minmax"}'
+        session.add(ds)
+        session.commit()
         result = retriever.retrieve(session, ds, QUERY, search_method="hybrid")
         pairs = {(r["segment_id"], r["score"]) for r in result}
         assert pairs == {(seg_a.id, 0.5), (seg_b.id, 0.5)}
+        assert all(r["source"] == "hybrid" for r in result)
+
+    def test_fusion_rrf_default_cross_blend(self, session, fake_embedder):
+        # 默认 rrf：两段在两路各占第 1/2 名 → 融合分相等（排名对称）
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        result = retriever.retrieve(session, ds, QUERY, search_method="hybrid")
+        ids = {r["segment_id"] for r in result}
+        assert ids == {seg_a.id, seg_b.id}
+        by_id = {r["segment_id"]: r["score"] for r in result}
+        assert by_id[seg_a.id] == pytest.approx(by_id[seg_b.id])   # RRF 对称 → 等分
         assert all(r["source"] == "hybrid" for r in result)
 
     def test_vector_only_raw_scores(self, session, fake_embedder):
@@ -453,3 +511,136 @@ class TestHitCount:
         session.refresh(session.exec(
             select(DocumentSegment).where(DocumentSegment.dataset_id == ds.id)
         ).all()[0])
+
+
+def _make_parent_child(session, ds, doc, parent_content, child_contents, start=0, vec=None):
+    """构造父块 + 子块（子块带向量与关键词），返回 (parent, children)。"""
+    parent = DocumentSegment(
+        dataset_id=ds.id, document_id=doc.id, index_node_id=str(uuid.uuid4()),
+        content=parent_content, position=start, token_count=round(len(parent_content) * 1.3),
+        level=0, parent_id=None, embedding=None,
+    )
+    session.add(parent)
+    session.commit()
+    session.refresh(parent)
+    children = []
+    for i, c in enumerate(child_contents):
+        seg = DocumentSegment(
+            dataset_id=ds.id, document_id=doc.id, index_node_id=str(uuid.uuid4()),
+            content=c, position=start + 1 + i, token_count=round(len(c) * 1.3),
+            level=1, parent_id=parent.id,
+            embedding=vectorize([vec], 8)[0] if vec is not None else None,
+        )
+        session.add(seg)
+        session.commit()
+        session.refresh(seg)
+        index_segment_keywords(session, seg, ds.id, doc.id)
+        session.commit()
+        children.append(seg)
+    return parent, children
+
+
+class TestParentBackfill:
+    def _seed(self, session):
+        provider = Provider(name="p", base_url="http://b", api_key="k", model_name="m")
+        session.add(provider)
+        session.commit()
+        session.refresh(provider)
+        ds = _make_dataset(session, provider_id=provider.id)
+        doc = DatasetDocument(dataset_id=ds.id, name="doc-p", content="x", enabled=True)
+        session.add(doc)
+        session.commit()
+        session.refresh(doc)
+        parent, children = _make_parent_child(
+            session, ds, doc,
+            "父块全文：人工智能与深度学习的关系总述。",
+            [LONG, LONG],   # 两个子块都命中关键词 人工智能
+            vec=[1, 0, 0, 0, 0, 0, 0, 0],
+        )
+        return ds, doc, parent, children
+
+    def test_backfill_replaces_group_when_min_hits_met(self, session, fake_embedder):
+        ds, doc, parent, children = self._seed(session)
+        ds.retrieve_config = (
+            '{"search_method": "hybrid", "parent_backfill": {"enabled": true, "min_hits": 2}}'
+        )
+        session.add(ds)
+        session.commit()
+        result = retriever.retrieve(session, ds, QUERY)
+        assert len(result) == 1
+        hit = result[0]
+        assert hit["content"] == parent.content
+        assert hit["segment_id"] in {c.id for c in children}   # 保留子段 id（最高分子段）
+        assert hit["document_id"] == doc.id
+        assert hit["document_name"] == "doc-p"
+        assert hit["chunk_index"] == min(c.position for c in children)   # 组内最小 position
+        assert "+parent" in hit["source"]
+        assert hit["score"] > 0
+
+    def test_backfill_skipped_when_min_hits_not_met(self, session, fake_embedder):
+        ds, doc, parent, children = self._seed(session)
+        ds.retrieve_config = (
+            '{"search_method": "hybrid", "parent_backfill": {"enabled": true, "min_hits": 3}}'
+        )
+        session.add(ds)
+        session.commit()
+        result = retriever.retrieve(session, ds, QUERY)
+        # 组内 2 < min_hits=3 → 不回填，返回两个子段
+        assert {r["segment_id"] for r in result} == {c.id for c in children}
+        assert all("+parent" not in r["source"] for r in result)
+
+    def test_backfill_disabled_by_default(self, session, fake_embedder):
+        ds, doc, parent, children = self._seed(session)
+        result = retriever.retrieve(session, ds, QUERY, search_method="hybrid")
+        assert {r["segment_id"] for r in result} == {c.id for c in children}
+        assert all("+parent" not in r["source"] for r in result)
+
+
+class TestRerank:
+    def test_rerank_enabled_reorders_and_replaces_score(self, session, fake_embedder, monkeypatch):
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = (
+            '{"search_method": "keyword", "rerank": {"enabled": true, "top_n": 5}}'
+        )
+        session.add(ds)
+        session.commit()
+
+        def fake_rerank(query, items, top_n, keep):
+            # 确定性假 rerank：按 segment_id 升序打分（与 BM25 降序相反 → 排序被改写）
+            ranked = sorted(items, key=lambda x: x["segment_id"])
+            return [
+                {**it, "score": 1.0 - i / 10.0, "source": it["source"] + "+rerank"}
+                for i, it in enumerate(ranked[:keep])
+            ]
+
+        monkeypatch.setattr(retriever, "rerank", fake_rerank)
+        result = retriever.retrieve(session, ds, QUERY)
+        assert [r["segment_id"] for r in result] == [seg_a.id, seg_b.id]   # rerank 后顺序反转
+        assert all("+rerank" in r["source"] for r in result)
+        assert result[0]["score"] == 1.0   # score 替换为 rerank 分
+
+    def test_rerank_disabled_untouched(self, session, fake_embedder, monkeypatch):
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        called = []
+        monkeypatch.setattr(retriever, "rerank", lambda *a, **k: called.append(1) or [])
+        result = retriever.retrieve(session, ds, QUERY, search_method="keyword")
+        assert called == []
+        assert len(result) == 2
+        assert all("+rerank" not in r["source"] for r in result)
+
+    def test_rerank_exception_degrades_to_skip(self, session, fake_embedder, monkeypatch, caplog):
+        import logging
+
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = '{"search_method": "keyword", "rerank": {"enabled": true}}'
+        session.add(ds)
+        session.commit()
+
+        def boom(*a, **k):
+            raise ValueError("reranker 模型不存在")
+
+        monkeypatch.setattr(retriever, "rerank", boom)
+        with caplog.at_level(logging.WARNING, logger="app.rag.retriever"):
+            result = retriever.retrieve(session, ds, QUERY)
+        assert len(result) == 2   # 降级不阻塞，返回原排序
+        assert any("rerank 不可用" in r.message for r in caplog.records)

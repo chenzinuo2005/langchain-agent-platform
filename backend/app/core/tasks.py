@@ -1,4 +1,4 @@
-"""进程内异步任务队列（asyncio.Queue + 单 worker，重启遗留任务置 failed）。"""
+"""进程内异步任务队列（asyncio.Queue + 单 worker，懒启动，重启遗留任务置 failed）。"""
 import asyncio
 import json
 import logging
@@ -12,27 +12,44 @@ from app.models import Task
 logger = logging.getLogger(__name__)
 
 
-def _not_registered(payload: dict):
-    """本轮占位：第 2 轮经 register_handler 接入真实处理。"""
-    raise ValueError("handler not registered")
-
-
-# task_type -> async handler；本轮仅占位，接入方式见 register_handler
-_handlers: dict[str, callable] = {
-    "index_doc": _not_registered,
-    "index_dataset": _not_registered,
-    "eval_run": _not_registered,
-}
+# task_type -> async handler；本轮经 register_handler 接入真实处理
+_handlers: dict[str, callable] = {}
 
 
 def register_handler(task_type: str):
-    """注册任务处理器（第 2 轮接入 _run_index/_run_index_docs/eval）。"""
+    """注册任务处理器（本轮接入 _run_index/_run_index_docs/eval）。"""
 
     def decorator(fn):
         _handlers[task_type] = fn
         return fn
 
     return decorator
+
+
+@register_handler("index_doc")
+async def _handle_index_doc(payload: dict) -> dict:
+    """单文档索引：动态 import 复用 datasets._run_index（避免模块级循环依赖）。"""
+    dataset_id = payload.get("dataset_id")
+    doc_id = payload.get("doc_id")
+    if dataset_id is None or doc_id is None:
+        raise ValueError("index_doc 缺少 dataset_id/doc_id")
+    from app.api.datasets import _run_index
+
+    await asyncio.to_thread(_run_index, dataset_id, doc_id)
+    return {"dataset_id": dataset_id, "doc_id": doc_id, "indexed": True}
+
+
+@register_handler("index_dataset")
+async def _handle_index_dataset(payload: dict) -> dict:
+    """全库（部分文档）索引：动态 import 复用 datasets._run_index_docs。"""
+    dataset_id = payload.get("dataset_id")
+    doc_ids = list(payload.get("doc_ids") or [])
+    if dataset_id is None or not doc_ids:
+        raise ValueError("index_dataset 缺少 dataset_id/doc_ids")
+    from app.api.datasets import _run_index_docs
+
+    await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
+    return {"dataset_id": dataset_id, "documents": len(doc_ids)}
 
 
 class TaskWorker:
@@ -42,10 +59,22 @@ class TaskWorker:
         self.max_queue = max_queue
         self._queue: asyncio.Queue | None = None
         self._task: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def start(self) -> None:
-        """启动 worker，并把 DB 中遗留 pending/running 任务置 failed（重启恢复）。"""
+        """启动 worker（幂等），并把 DB 中遗留 pending/running 任务置 failed（重启恢复）。"""
+        if self._queue is not None:
+            return
+        self._cleanup_leftover()
         self._queue = asyncio.Queue(maxsize=self.max_queue)
+        self._loop = asyncio.get_running_loop()
+        self._task = asyncio.create_task(self._worker_loop(), name="task-worker")
+
+    def _cleanup_leftover(self) -> None:
+        """服务重启兜底：遗留 pending/running 任务置 failed。
+
+        同步执行并在入队前完成，避免竞态误伤刚入队的新任务。
+        """
         try:
             with Session(engine) as session:
                 session.execute(
@@ -57,7 +86,6 @@ class TaskWorker:
                 session.commit()
         except Exception:
             logger.error("启动时清理遗留任务失败", exc_info=True)
-        self._task = asyncio.create_task(self._worker_loop(), name="task-worker")
 
     async def shutdown(self) -> None:
         """取消 worker（不等待队列排空，重启兜底由 start() 清理覆盖）。"""
@@ -71,6 +99,7 @@ class TaskWorker:
 
     def enqueue(self, session: Session, task_type: str, payload: dict) -> Task:
         """先写 DB（pending）再入队，返回 Task；未启动或队列满时置 failed 不执行。"""
+        ensure_started()
         task = Task(
             type=task_type,
             status="pending",
@@ -152,5 +181,41 @@ class TaskWorker:
         """按类型分发表；未注册 handler 抛错（由 _run_task 置 failed）。"""
         handler = _handlers.get(task_type)
         if handler is None:
-            raise ValueError("handler not registered")
+            raise ValueError(f"handler not registered: {task_type}")
         return await handler(payload)
+
+
+# ---------------------------------------------------------------------------
+# 模块级单例 + 懒启动（不依赖 main.py lifespan；第 3 轮如需显式启停可换回 start/shutdown）
+# ---------------------------------------------------------------------------
+_worker: TaskWorker | None = None
+_started_loop: asyncio.AbstractEventLoop | None = None
+
+
+def get_worker() -> TaskWorker:
+    """模块级 TaskWorker 单例。"""
+    global _worker
+    if _worker is None:
+        _worker = TaskWorker()
+    return _worker
+
+
+def ensure_started() -> None:
+    """幂等懒启动：首次在运行中事件循环内同步建队列 + 挂 worker 循环。
+
+    同步初始化（而非 create_task(start())）是为了避免入队紧跟启动时
+    “队列尚未建好”的竞态；DB 遗留任务清理在建队列前同步完成，避免误伤新任务。
+    跨事件循环（如测试逐个 TestClient 各自 loop）时自动按新 loop 重建。
+    """
+    global _started_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return   # 无运行中事件循环：暂不启动，enqueue 会按未启动置 failed
+    worker = get_worker()
+    if worker._queue is not None and worker._loop is loop:
+        return
+    worker._cleanup_leftover()
+    worker._queue = asyncio.Queue(maxsize=worker.max_queue)
+    worker._loop = loop
+    worker._task = asyncio.create_task(worker._worker_loop(), name="task-worker")
