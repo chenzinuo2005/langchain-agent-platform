@@ -198,6 +198,71 @@ def test_two_round_continuation_plan_execute(client, monkeypatch):
     assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
 
 
+class _RecordingChatModel(_MemoryChatModel):
+    """记录每次模型调用收到的 messages 列表，用于断言图输入无重复消息。"""
+
+    def __init__(self):
+        super().__init__()
+        # BaseChatModel 是 pydantic 模型，普通赋值会被字段校验拦截，需绕过
+        object.__setattr__(self, "calls", [])
+
+    def _answer(self, messages):
+        self.calls.append(list(messages))
+        return super()._answer(messages)
+
+
+def _human_contents(messages) -> list[str]:
+    return [str(m.content) for m in messages if getattr(m, "type", "") == "human"]
+
+
+def test_chat_ignores_history_when_conversation_id(client, monkeypatch):
+    """带 conversation_id 时忽略 body.history（P0：checkpoint 已含完整历史，
+    避免 add_messages 按 message id 叠加导致旧消息翻倍）。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="去重Agent")
+    conv = client.post("/api/conversations", json={"agent_id": agent["id"]}).json()
+    model = _RecordingChatModel()
+    monkeypatch.setattr("app.api.chat.build_llm", lambda *a, **k: model)
+    resp1 = client.post(
+        f"/api/chat/{agent['id']}",
+        json={"message": "你好", "conversation_id": conv["id"], "history": []},
+    )
+    assert resp1.status_code == 200
+    assert "上下文1条" in resp1.text
+    # 第二轮：前端仍携带含第一轮消息的 history，但后端应忽略，只叠加当前轮「继续」
+    resp2 = client.post(
+        f"/api/chat/{agent['id']}",
+        json={
+            "message": "继续",
+            "conversation_id": conv["id"],
+            "history": [{"role": "user", "content": "你好"}],
+        },
+    )
+    assert resp2.status_code == 200
+    assert "上下文2条" in resp2.text
+    # 模型收到的第二轮输入：u1 只出现一次，无重复叠加
+    assert len(model.calls) == 2
+    assert _human_contents(model.calls[1]) == ["你好", "继续"]
+
+
+def test_chat_history_used_without_conversation_id(client, monkeypatch):
+    """不传 conversation_id 时 body.history 仍生效（现状行为不变）。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="无会话历史Agent")
+    model = _RecordingChatModel()
+    monkeypatch.setattr("app.api.chat.build_llm", lambda *a, **k: model)
+    resp = client.post(
+        f"/api/chat/{agent['id']}",
+        json={
+            "message": "继续",
+            "history": [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "收到"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert "上下文2条" in resp.text
+    assert _human_contents(model.calls[0]) == ["你好", "继续"]
+
+
 # ---------------------------------------------------------------------------
 # 会话归属校验 / 归档
 # ---------------------------------------------------------------------------

@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildKbLogText, normalizeVarOptions, validateVariableValues } from "../pages/TestChat";
+import type { MutableRefObject } from "react";
+import {
+  buildKbLogText,
+  cancelStream,
+  isStaleStream,
+  normalizeVarOptions,
+  validateVariableValues,
+} from "../pages/TestChat";
 import type { AgentVariables, KbRetrievalEvent } from "../types";
 
 function makeEvent(over: Partial<KbRetrievalEvent> = {}): KbRetrievalEvent {
@@ -75,5 +82,38 @@ describe("normalizeVarOptions", () => {
 
   it("无 options 时返回空数组", () => {
     expect(normalizeVarOptions(makeVar({ type: "select" }))).toEqual([]);
+  });
+});
+
+describe("isStaleStream", () => {
+  it("序号一致时视为当前流", () => {
+    expect(isStaleStream(3, 3)).toBe(false);
+  });
+
+  it("序号不一致时视为过期流", () => {
+    expect(isStaleStream(2, 3)).toBe(true);
+    expect(isStaleStream(4, 3)).toBe(true);
+  });
+});
+
+describe("cancelStream", () => {
+  function makeAbortRef(controller: AbortController | null): MutableRefObject<AbortController | null> {
+    return { current: controller };
+  }
+
+  it("中止当前流并递增序号", () => {
+    const controller = new AbortController();
+    const abortRef = makeAbortRef(controller);
+    const streamSeqRef: MutableRefObject<number> = { current: 1 };
+    cancelStream(abortRef, streamSeqRef);
+    expect(controller.signal.aborted).toBe(true);
+    expect(streamSeqRef.current).toBe(2);
+  });
+
+  it("无活动流时仅递增序号使旧流失效", () => {
+    const abortRef = makeAbortRef(null);
+    const streamSeqRef: MutableRefObject<number> = { current: 5 };
+    cancelStream(abortRef, streamSeqRef);
+    expect(streamSeqRef.current).toBe(6);
   });
 });

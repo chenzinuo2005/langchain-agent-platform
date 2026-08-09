@@ -84,6 +84,37 @@ def test_publish_validation(client):
 
 
 # ---------------------------------------------------------------------------
+# AgentOut 返回发布状态（契约：published/share_token 必须回显）
+# ---------------------------------------------------------------------------
+def test_agent_out_publish_state(client):
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="状态Agent")
+    # 未发布 → 默认 published=false、share_token=None
+    detail = client.get(f"/api/agents/{agent['id']}").json()
+    assert detail["published"] is False
+    assert detail["share_token"] is None
+    listing = client.get("/api/agents").json()
+    created = next(a for a in listing if a["id"] == agent["id"])
+    assert created["published"] is False
+    assert created["share_token"] is None
+    # 发布 → GET 详情与列表均回显 published=true 且 share_token 非空
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    detail = client.get(f"/api/agents/{agent['id']}").json()
+    assert detail["published"] is True
+    assert detail["share_token"] == token
+    listing = client.get("/api/agents").json()
+    published = next(a for a in listing if a["id"] == agent["id"])
+    assert published["published"] is True
+    assert published["share_token"] == token
+    # 撤销 → published=false、share_token=None
+    resp = client.post(f"/api/agents/{agent['id']}/unpublish")
+    assert resp.json() == {"published": False}
+    detail = client.get(f"/api/agents/{agent['id']}").json()
+    assert detail["published"] is False
+    assert detail["share_token"] is None
+
+
+# ---------------------------------------------------------------------------
 # 分享对话
 # ---------------------------------------------------------------------------
 def test_share_chat_stream(client, fake_chat_llm):

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { useParams } from "react-router-dom";
 import {
   Alert,
@@ -83,6 +83,20 @@ export function validateVariableValues(
     .map((v) => v.label);
 }
 
+/** 中止当前流并递增序号，使旧流后续帧全部失效。 */
+export function cancelStream(
+  abortRef: MutableRefObject<AbortController | null>,
+  streamSeqRef: MutableRefObject<number>
+): void {
+  abortRef.current?.abort();
+  streamSeqRef.current++;
+}
+
+/** 帧序号与当前序号不一致时视为过期流，直接丢弃。 */
+export function isStaleStream(seq: number, currentSeq: number): boolean {
+  return seq !== currentSeq;
+}
+
 async function streamChat(
   agentId: number,
   message: string,
@@ -162,6 +176,7 @@ export default function TestChat() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<ChatMsg[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const streamSeqRef = useRef(0);
   const conversationIdRef = useRef<number | null>(null);
   const varsCollectedRef = useRef(false);
   const restoreTokenRef = useRef(0);
@@ -226,6 +241,7 @@ export default function TestChat() {
   }, [messages]);
 
   const handleConversationChange = (v: string | number) => {
+    cancelStream(abortRef, streamSeqRef);
     restoreTokenRef.current++;
     setMessages([]);
     setVariables({});
@@ -256,6 +272,7 @@ export default function TestChat() {
   };
 
   const handleDeleteConversation = useCallback(async () => {
+    cancelStream(abortRef, streamSeqRef);
     const id = currentConversationId;
     if (!id) return;
     try {
@@ -275,6 +292,7 @@ export default function TestChat() {
   const doSend = useCallback(
     async (text: string, variablesForSend: Record<string, unknown>) => {
       if (sending || !currentId) return;
+      const seq = ++streamSeqRef.current;
       setInput("");
       setMessages((prev) => [
         ...prev,
@@ -321,9 +339,12 @@ export default function TestChat() {
         const controller = new AbortController();
         abortRef.current = controller;
         await streamChat(currentId, text, history, {
-          token: (d) =>
-            appendToLast((m) => ({ ...m, content: m.content + d.content, error: false })),
-          reasoning: (d) =>
+          token: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
+            appendToLast((m) => ({ ...m, content: m.content + d.content, error: false }));
+          },
+          reasoning: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
             appendToLast((m) => {
               const last = m.logs[m.logs.length - 1];
               const text = last?.type === "reasoning" ? last.text + d.content : d.content;
@@ -334,24 +355,30 @@ export default function TestChat() {
                   { type: "reasoning", text: text.slice(-3000) },
                 ],
               };
-            }),
-          tool_call: (d) =>
+            });
+          },
+          tool_call: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
             appendToLast((m) => ({
               ...m,
               logs: [
                 ...m.logs,
                 { type: "tool_call", text: `调用 ${d.name}(${JSON.stringify(d.args)})` },
               ],
-            })),
-          tool_result: (d) =>
+            }));
+          },
+          tool_result: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
             appendToLast((m) => {
               const out = typeof d.output === "string" ? d.output : JSON.stringify(d.output);
               return {
                 ...m,
                 logs: [...m.logs, { type: "tool_result", text: `结果: ${out.slice(0, 200)}` }],
               };
-            }),
-          kb_retrieval: (d) =>
+            });
+          },
+          kb_retrieval: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
             appendToLast((m) => ({
               ...m,
               logs: [
@@ -362,8 +389,10 @@ export default function TestChat() {
                   payload: d,
                 },
               ],
-            })),
-          plan: (d) =>
+            }));
+          },
+          plan: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
             appendToLast((m) => {
               const revised = m.logs.some((l) => l.type === "plan");
               return {
@@ -378,8 +407,10 @@ export default function TestChat() {
                   },
                 ],
               };
-            }),
-          step: (d) =>
+            });
+          },
+          step: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
             appendToLast((m) => ({
               ...m,
               logs: [
@@ -389,15 +420,27 @@ export default function TestChat() {
                   text: `步骤完成「${d.task}」: ${d.result.slice(0, 200)}`,
                 },
               ],
-            })),
-          answer: (d) => appendToLast((m) => ({ ...m, content: d.content, error: false })),
-          done: () => setSending(false),
-          error: (d) => appendToLast((m) => ({ ...m, content: d.message, error: true })),
+            }));
+          },
+          answer: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
+            appendToLast((m) => ({ ...m, content: d.content, error: false }));
+          },
+          done: () => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
+            setSending(false);
+          },
+          error: (d) => {
+            if (isStaleStream(seq, streamSeqRef.current)) return;
+            appendToLast((m) => ({ ...m, content: d.message, error: true }));
+          },
         }, controller.signal, extra);
       } catch (e) {
+        if (isStaleStream(seq, streamSeqRef.current)) return;
         if ((e as Error).name === "AbortError") return;
         appendToLast((m) => ({ ...m, content: (e as Error).message, error: true }));
       } finally {
+        if (isStaleStream(seq, streamSeqRef.current)) return;
         if (abortRef.current?.signal.aborted === false) abortRef.current = null;
         setSending(false);
       }
@@ -462,6 +505,7 @@ export default function TestChat() {
             value={currentId || undefined}
             placeholder="请选择要调试的 Agent"
             onChange={(v) => {
+              cancelStream(abortRef, streamSeqRef);
               setCurrentId(v);
               setMessages([]);   // 切换 Agent 后清空旧会话，避免历史串味
               setSending(false);
@@ -499,6 +543,7 @@ export default function TestChat() {
           <Button
             size="small"
             onClick={() => {
+              cancelStream(abortRef, streamSeqRef);
               setMessages([]);
               setSending(false);
             }}

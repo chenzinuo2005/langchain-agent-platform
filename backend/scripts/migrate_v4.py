@@ -28,9 +28,8 @@ MIGRATIONS = {
         ("level", "INTEGER NOT NULL DEFAULT 0"),
         ("enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ],
-    "evalrun": [
-        ("prompt_version", "INTEGER"),
-    ],
+    # 注意：evalrun 为 v4 新建表，prompt_version 已在 TABLES 建表 DDL 中，
+    # 不得重复维护在此（旧库无此表时 ALTER 会报 no such table）
 }
 
 TABLES = {
@@ -138,13 +137,7 @@ def migrate(db_path: str) -> None:
     try:
         cur = conn.cursor()
         changed = 0
-        for table, cols in MIGRATIONS.items():
-            existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table})")}
-            for name, decl in cols:
-                if name not in existing:
-                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-                    print(f"{db_path}: {table}.{name} 已添加")
-                    changed += 1
+        # 先建表（CREATE TABLE IF NOT EXISTS），确保 MIGRATIONS 列迁移的目标表存在
         for name, ddl in TABLES.items():
             is_new = cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -153,7 +146,29 @@ def migrate(db_path: str) -> None:
             if is_new:
                 print(f"{db_path}: 表 {name} 已创建")
                 changed += 1
+        for table, cols in MIGRATIONS.items():
+            # 双保险：表不存在时跳过该表的列迁移（如旧库从未建过此表）
+            exists = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            if exists is None:
+                print(f"{db_path}: 表 {table} 不存在，跳过其列迁移")
+                continue
+            existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in existing:
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                    print(f"{db_path}: {table}.{name} 已添加")
+                    changed += 1
         for index, cols in INDEXES:
+            # 防御：索引依赖的表不存在（如全新空库）时跳过，避免 no such table
+            base_table = cols.split("(")[0].strip()
+            exists = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (base_table,)
+            ).fetchone()
+            if exists is None:
+                print(f"{db_path}: 表 {base_table} 不存在，跳过索引 {index}")
+                continue
             cur.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {cols}")
         conn.commit()
         if not changed:

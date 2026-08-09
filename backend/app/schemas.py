@@ -115,6 +115,8 @@ class AgentOut(BaseModel):
     temperature: float | None
     reasoning_effort: str | None = None
     variables: list[dict] = []   # P1-5 对话变量定义
+    published: bool = False      # P0-3 发布状态（前端渲染「已发布」标签）
+    share_token: str | None = None   # P0-3 分享 token（前端拼接分享链接）
 
 
 class ChatMessage(BaseModel):

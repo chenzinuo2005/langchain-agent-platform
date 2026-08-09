@@ -206,6 +206,7 @@ async def _run_chat_stream(
     conversation_id: int | None,
     variables: dict,
     session: Session,
+    history: list | None = None,
 ):
     """单轮流式执行核心：yield (event, data) 事件对，事件集合与旧版完全一致。
 
@@ -233,7 +234,7 @@ async def _run_chat_stream(
                 config["configurable"] = {"thread_id": str(conversation_id)}
             config["callbacks"] = [handler]
             async for _ns, mode_name, value in graph.astream(
-                _history_input(agent.reasoning_mode, body.message, body.history),
+                _history_input(agent.reasoning_mode, body.message, body.history if history is None else history),
                 config,
                 stream_mode=["messages", "updates"],
                 subgraphs=True,
@@ -336,13 +337,17 @@ async def chat(agent_id: int, body: ChatRequest, session: Session = Depends(get_
         session.refresh(conversation)
         cid = conversation.id
     variables = _merge_variables(agent, body.variables, conversation)
+    # 带 conversation_id 时忽略 body.history：checkpointer 恢复的状态即完整历史，
+    # 前端携带的最近 20 条 history 经 add_messages 按 message id 合并（不按内容去重）
+    # 会与 checkpoint 恢复的消息叠加，导致旧消息逐轮翻倍；故此处置空，交由图状态恢复
+    history = [] if body.conversation_id is not None else body.history
 
     async def event_generator():
         # 同一会话串行：整个流式过程持锁，防止 checkpointer 状态被并发覆盖
         async with _lock_for(cid):
             async for event, data in _run_chat_stream(
                 agent, body, persist=True, conversation_id=cid,
-                variables=variables, session=session,
+                variables=variables, session=session, history=history,
             ):
                 yield _sse(event, data)
 

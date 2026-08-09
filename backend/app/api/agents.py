@@ -57,6 +57,8 @@ def _to_out(row: Agent) -> AgentOut:
         temperature=row.temperature,
         reasoning_effort=row.reasoning_effort,
         variables=json.loads(row.variables_json or "[]"),
+        published=row.published,
+        share_token=row.share_token,
     )
 
 
