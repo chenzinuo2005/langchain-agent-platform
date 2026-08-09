@@ -1,6 +1,7 @@
 """/api/datasets 端点集成测试（主路径 + 错误路径）。"""
 import json
 
+import pytest
 from sqlmodel import Session, select
 
 from conftest import (
@@ -471,6 +472,51 @@ def test_preview_invalid_chunk_size(client):
     assert "chunk_size" in resp.json()["detail"]
 
 
+def test_preview_parent_chunk_two_level(client):
+    """P2: 启用 parent_chunk 的 preview 返回两级结构（parents 存在、chunks 为子块）；
+    未启用时不返回 parents（旧响应字节兼容）。"""
+    ds = _mk_hq_dataset(client)
+    d1 = upload_text_doc(client, ds["id"], DOC_A, name="a.txt")
+    # 未启用：响应不含 parents 键
+    resp = client.post(f"/api/datasets/{ds['id']}/documents/{d1['id']}/preview", json={})
+    assert resp.status_code == 200
+    assert "parents" not in resp.json()
+    # 启用：三段内容（\n\n 分隔，每段 200+ 字符）→ 每段一个父块，段内按 50 字符切子块
+    long_content = "\n\n".join(f"第{i}段" + "内容填充" * 50 for i in range(3))
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/{d1['id']}/preview",
+        json={
+            "content": long_content,
+            "index_config": {
+                "chunk_size": 50,
+                "chunk_overlap": 0,
+                "parent_chunk": {"enabled": True, "chunk_size": 300,
+                                 "separators": ["\n\n", "\n"]},
+            },
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "parents" in body
+    assert "chunks" in body
+    assert body["total"] == len(body["chunks"])
+    assert len(body["parents"]) == 3
+    assert all({"index", "content", "tokens"} <= set(p) for p in body["parents"])
+    # chunks 为子块（父块切分后的子片段），子块数 > 父块数
+    assert len(body["chunks"]) > len(body["parents"])
+    assert all({"index", "content", "tokens"} <= set(c) for c in body["chunks"])
+    assert all(c["content"] != p["content"] for c in body["chunks"] for p in body["parents"])
+
+
+def test_extract_text_output_too_large_raises():
+    """P2: 解析后文本超过 500 万字符 → ValueError 中文提示（txt 分支同样受上限约束）。"""
+    from app.core.rag.extractors import MAX_EXTRACT_CHARS, extract_text
+
+    with pytest.raises(ValueError) as ei:
+        extract_text("big.txt", b"a" * (MAX_EXTRACT_CHARS + 1))
+    assert "500 万字符" in str(ei.value)
+
+
 def test_reindex_document_content_changed(client):
     ds = _mk_hq_dataset(client)
     d1 = upload_text_doc(client, ds["id"], "短文一。", name="a.txt")
@@ -646,6 +692,20 @@ def test_retrieve_fusion_minmax_echo(client):
     assert resp.status_code == 200
     cfg = resp.json()["config_used"]
     assert cfg["fusion"] == "minmax"
+    assert resp.json()["total"] > 0
+
+
+def test_retrieve_fusion_invalid_echoes_rrf(client):
+    """P2: 配置 fusion=fancy（非法）→ retriever 实际回落 rrf，config_used 回显 rrf（与生效一致）。"""
+    ds, a, b = _seed_two_docs(client)
+    resp = client.patch(f"/api/datasets/{ds['id']}", json={"retrieve_config": {"fusion": "fancy"}})
+    assert resp.status_code == 200
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "alpha 量子计算基础教程", "search_method": "hybrid"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["config_used"]["fusion"] == "rrf"
     assert resp.json()["total"] > 0
 
 

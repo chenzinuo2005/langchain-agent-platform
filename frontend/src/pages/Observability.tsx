@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { message, Select, Spin, Table, Tag } from "antd";
 import type { TableColumnsType } from "antd";
 import { api } from "../api";
@@ -99,27 +99,36 @@ export default function Observability() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [loading, setLoading] = useState(false);
+  const summarySeqRef = useRef(0);
+  const tracesSeqRef = useRef(0);
 
   const loadSummary = useCallback(async () => {
+    const seq = ++summarySeqRef.current;
     try {
-      setSummary(await api<ObservabilitySummaryOut>(`/api/observability/summary?days=${days}`));
+      const d = await api<ObservabilitySummaryOut>(`/api/observability/summary?days=${days}`);
+      if (seq !== summarySeqRef.current) return;
+      setSummary(d);
     } catch (e) {
+      if (seq !== summarySeqRef.current) return;
       message.error((e as Error).message);
     }
   }, [days]);
 
   const loadTraces = useCallback(async () => {
+    const seq = ++tracesSeqRef.current;
     setLoading(true);
     try {
       const d = await api<TraceListOut>(
         `/api/observability/traces?page=${page}&page_size=${pageSize}`
       );
+      if (seq !== tracesSeqRef.current) return;
       setTraces(d.items);
       setTotal(d.total);
     } catch (e) {
+      if (seq !== tracesSeqRef.current) return;
       message.error((e as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === tracesSeqRef.current) setLoading(false);
     }
   }, [page, pageSize]);
 

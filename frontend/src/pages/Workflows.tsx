@@ -191,7 +191,9 @@ export default function Workflows() {
       const a = document.createElement("a");
       a.href = url;
       a.download = `${row.name}.workflow.json`;
+      document.body.appendChild(a);
       a.click();
+      a.remove();
       URL.revokeObjectURL(url);
       message.success("已导出");
     } catch (e) {

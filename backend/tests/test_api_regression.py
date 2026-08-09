@@ -1,7 +1,8 @@
 """旧端点主路径回归：providers / tools / agents / workflows / chat。"""
 import json
 
-from sqlmodel import Session
+from sqlalchemy import text as sa_text
+from sqlmodel import Session, select
 
 from conftest import (
     _FakeToolCallingChatModel,
@@ -13,7 +14,16 @@ from conftest import (
     upload_text_doc,
 )
 from app.db import engine
-from app.models import Agent, Provider
+from app.models import (
+    Agent,
+    Conversation,
+    ConversationMessage,
+    EvalRun,
+    LLMCallLog,
+    PromptVersion,
+    Provider,
+    Trace,
+)
 
 OPENAPI_SPEC = {
     "openapi": "3.0.0",
@@ -295,6 +305,63 @@ def test_agent_delete_referenced_by_workflow(client):
     assert "子 Agent" in resp.json()["detail"]
     client.delete(f"/api/workflows/{wf_id}")
     assert client.delete(f"/api/agents/{orch['id']}").status_code == 200
+
+
+def test_agent_delete_cascades_dependent_rows(client, fake_chat_llm):
+    """P2-2 删 agent 级联清理：会话（含 checkpoint 线程）/评测/版本/调用日志无残留。"""
+    # 本文件无 clean_chat_domain 夹具，先清掉无 agent 外键的 trace/llm_call_log/checkpoints 残留
+    # （checkpoint 表首次聊天才创建，可能不存在，忽略；langgraph 3.x 写表名为 writes）
+    with engine.begin() as conn:
+        for t in ("checkpoints", "writes", "llm_call_log", "trace"):
+            try:
+                conn.execute(sa_text(f"DELETE FROM {t}"))
+            except Exception:
+                pass
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="级联Agent")
+    conv = client.post("/api/conversations", json={"agent_id": agent["id"]}).json()
+    # 一轮对话 → 消息 + checkpointer 线程落库
+    resp = client.post(
+        f"/api/chat/{agent['id']}",
+        json={"message": "你好", "conversation_id": conv["id"]},
+    )
+    assert resp.status_code == 200
+    # 评测（pending）+ prompt 版本快照 + 调用日志（随 Trace 落库）
+    resp = client.post(f"/api/agents/{agent['id']}/prompts", json={"note": "v1 快照"})
+    assert resp.status_code == 200
+    with Session(engine) as session:
+        session.add(EvalRun(agent_id=agent["id"], status="pending", dataset_json="[]"))
+        trace = Trace(
+            request_id="test-cascade-rid", target_type="agent", target_id=agent["id"],
+            mode="tool_calling", status="success",
+        )
+        session.add(trace)
+        session.flush()
+        session.add(LLMCallLog(trace_id=trace.id, agent_id=agent["id"], model="fake-model"))
+        session.commit()
+    with Session(engine) as session:
+        assert len(session.exec(select(Conversation).where(Conversation.agent_id == agent["id"])).all()) == 1
+        assert len(session.exec(select(EvalRun).where(EvalRun.agent_id == agent["id"])).all()) == 1
+        assert len(session.exec(select(PromptVersion).where(PromptVersion.agent_id == agent["id"])).all()) == 1
+        # 聊一轮会落 1 条 LLMCallLog，此处 >= 1 即可（删后必须为 0）
+        assert len(session.exec(select(LLMCallLog).where(LLMCallLog.agent_id == agent["id"])).all()) >= 1
+    resp = client.delete(f"/api/agents/{agent['id']}")
+    assert resp.status_code == 200
+    # 会话表 / 会话消息 / evalrun / promptversion / llmcalllog 均无残留
+    with Session(engine) as session:
+        assert session.exec(select(Conversation).where(Conversation.agent_id == agent["id"])).all() == []
+        assert session.exec(select(ConversationMessage).where(ConversationMessage.conversation_id == conv["id"])).all() == []
+        assert session.exec(select(EvalRun).where(EvalRun.agent_id == agent["id"])).all() == []
+        assert session.exec(select(PromptVersion).where(PromptVersion.agent_id == agent["id"])).all() == []
+        assert session.exec(select(LLMCallLog).where(LLMCallLog.agent_id == agent["id"])).all() == []
+    # checkpointer 线程已删（thread_id = str(会话 id)，无 FK 需显式清理）
+    tid = str(conv["id"])
+    with engine.begin() as conn:
+        for t in ("checkpoints", "writes"):
+            cnt = conn.execute(
+                sa_text(f"SELECT COUNT(*) FROM {t} WHERE thread_id = :tid"), {"tid": tid}
+            ).fetchone()[0]
+            assert cnt == 0
 
 
 # ---------------------------------------------------------------------------
@@ -609,3 +676,21 @@ def test_workflow_run_kb_retrieval(client, monkeypatch):
 
 def test_workflow_run_not_found(client):
     assert client.post("/api/workflows/999/run", json={"message": "x"}).status_code == 404
+
+
+def test_lifespan_shutdown_closes_checkpointer():
+    """TestClient 上下文退出应执行 lifespan shutdown 并调用 close_saver 置空全局。
+
+    在 portal 事件循环内创建 checkpointer（模拟会话中使用过），退出后断言
+    persistence._saver 已置空。若 TestClient 版本不触发 shutdown，此用例会失败，
+    届时按实施说明以报告为准（该断言非强求）。
+    """
+    from fastapi.testclient import TestClient
+
+    from app.core import persistence
+    from app.main import app
+
+    with TestClient(app) as c:
+        c.portal.call(persistence.get_saver)
+        assert persistence._saver is not None
+    assert persistence._saver is None

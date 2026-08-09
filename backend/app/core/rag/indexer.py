@@ -248,22 +248,69 @@ def index_document(session: Session, dataset: Dataset, doc: DatasetDocument) -> 
     refresh_dataset_stats(session, dataset.id)
 
 
-def preview_chunks(content: str, index_config: dict) -> list[dict]:
-    """切分预览（不落库）：清洗 + 切分 + 每段 position/token_count 估算。"""
+def preview_chunks(content: str, index_config: dict) -> list[dict] | dict:
+    """切分预览（不落库）：清洗 + 切分 + 每段 position/token_count 估算。
+
+    - parent_chunk 未启用：返回子块列表（旧形状，字节兼容）；
+    - parent_chunk 启用：返回 {"chunks": 子块(含 index/content/tokens), "parents": 父块(含 index/content/tokens)}
+      两级结构，切分参数与 _split_doc_segments 对齐（父块 chunk_size/overlap=0/父级 separators，
+      父块无有效子块则整块跳过）。
+    """
     cfg = index_config or {}
-    chunks = split_text(
+    parent_cfg = cfg.get("parent_chunk") or {}
+    chunk_size = int(cfg.get("chunk_size", 600))
+    chunk_overlap = int(cfg.get("chunk_overlap", 60))
+    separators = cfg.get("separators")
+
+    if not parent_cfg.get("enabled"):
+        chunks = split_text(
+            content,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            separators=separators,
+        )
+        result = []
+        for i, text in enumerate(chunks):
+            text = clean_text(text)
+            if not text:
+                continue
+            result.append({"index": i + 1, "content": text, "tokens": estimate_tokens(text)})
+        return result
+
+    # 两级切分：父块 → 子块（与 _split_doc_segments 的父块配置一致）
+    parent_size = int(parent_cfg.get("chunk_size", 1200))
+    parent_separators = parent_cfg.get("separators") or ["\n\n", "\n"]
+    parents: list[dict] = []
+    children: list[dict] = []
+    parent_index = 0
+    child_index = 0
+    for ptext in split_text(
         content,
-        chunk_size=int(cfg.get("chunk_size", 600)),
-        chunk_overlap=int(cfg.get("chunk_overlap", 60)),
-        separators=cfg.get("separators"),
-    )
-    result = []
-    for i, text in enumerate(chunks):
-        text = clean_text(text)
-        if not text:
+        chunk_size=parent_size,
+        chunk_overlap=0,
+        separators=parent_separators,
+    ):
+        ptext = clean_text(ptext)
+        if not ptext:
             continue
-        result.append({"index": i + 1, "content": text, "tokens": estimate_tokens(text)})
-    return result
+        sub: list[dict] = []
+        for ctext in split_text(
+            ptext,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            separators=separators,
+        ):
+            ctext = clean_text(ctext)
+            if not ctext:
+                continue
+            child_index += 1
+            sub.append({"index": child_index, "content": ctext, "tokens": estimate_tokens(ctext)})
+        if not sub:
+            continue   # 父块无有效子块 → 整体跳过（与索引路径一致）
+        parent_index += 1
+        parents.append({"index": parent_index, "content": ptext, "tokens": estimate_tokens(ptext)})
+        children.extend(sub)
+    return {"chunks": children, "parents": parents}
 
 
 def refresh_dataset_stats(session: Session, dataset_id: int) -> None:

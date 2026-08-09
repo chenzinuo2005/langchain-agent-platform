@@ -15,8 +15,6 @@ const Workflows = lazy(() => import("./pages/Workflows"));
 const Observability = lazy(() => import("./pages/Observability"));
 const Share = lazy(() => import("./pages/Share"));
 const NotFound = lazy(() => import("./pages/NotFound"));
-// TODO(下一轮): 创建 pages/Observability.tsx 后取消以下注释
-// const Observability = lazy(() => import("./pages/Observability"));
 
 const NAV_ITEMS = [
   { path: "/dashboard", label: "仪表盘" },

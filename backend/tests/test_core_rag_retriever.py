@@ -533,6 +533,25 @@ class TestScoreThreshold:
                                     score_threshold=lo - 0.001, top_k=1)
         assert len(result) == 1
 
+    def test_string_threshold_from_config_coerced(self, session, fake_embedder):
+        """P2 配置 score_threshold 为字符串（如 "0.5"）→ 强转 float 后过滤生效，检索不 500。"""
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        expected = _expected_keyword_scores(session, ds, QUERY)
+        mid = (expected[seg_a.id] + expected[seg_b.id]) / 2
+        ds.retrieve_config = f'{{"search_method": "keyword", "score_threshold": "{mid}"}}'
+        session.add(ds)
+        session.commit()
+        result = retriever.retrieve(session, ds, QUERY)
+        assert [r["segment_id"] for r in result] == [seg_b.id]   # 仅高分段通过阈值
+
+    def test_invalid_string_threshold_no_filter(self, session, fake_embedder):
+        """P2 非法字符串阈值（无法转 float）→ 视为未配置，不过滤、不抛错。"""
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = '{"search_method": "keyword", "score_threshold": "abc"}'
+        session.add(ds)
+        session.commit()
+        assert len(retriever.retrieve(session, ds, QUERY)) == 2
+
 
 class TestHitCount:
     def test_incremented_on_retrieve(self, session, fake_embedder):

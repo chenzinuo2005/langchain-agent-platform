@@ -24,7 +24,7 @@ export function parseSseFrames(buffer: string): { frames: SseFrame[]; rest: stri
           dataLines.push(line.slice(5).replace(/^\s/, ""));
         }
       }
-      if (event && dataLines.length) frames.push({ event, data: dataLines.join("\n") });
+      if (dataLines.length) frames.push({ event, data: dataLines.join("\n") });
     }
   }
   return { frames, rest };
@@ -67,7 +67,13 @@ export async function readSseStream(
     const { frames, rest } = parseSseFrames(buffer);
     buffer = rest;
     for (const { event, data } of frames) {
-      const parsed: unknown = JSON.parse(data);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(data);
+      } catch (e) {
+        console.warn("SSE 帧 JSON 解析失败，已跳过", data, e);
+        continue;
+      }
       onFrame(event, parsed);
     }
   }

@@ -10,7 +10,7 @@ from sqlmodel import Session
 from ..core.agents.factory import agent_config, build_agent, plan_display
 from ..core.exc import exc_message
 from ..core.llm_factory import build_llm, resolve_reasoning
-from ..core.locks import conv_lock_for
+from ..core.locks import conv_lock_for, conv_lock_release
 from ..core.persistence import get_saver
 from ..core.tools.loader import load_tools_context
 from ..core.usage import build_usage_handler, cost_for
@@ -84,13 +84,19 @@ def _merge_variables(agent: Agent, body_variables: dict, conversation: Conversat
 
 def _apply_variables(prompt: str, variables: dict) -> str:
     """P1-5 变量注入：prompt 含 {name} 占位符且有值时用 str.format 替换；
-    替换失败或没有占位符则降级为追加「当前用户变量」段落。"""
+    替换失败或没有占位符则降级为追加「当前用户变量」段落。
+
+    P2-1 双花括号保护：prompt 中的 {{ }}（JSON 示例等）会被 str.format 折叠，
+    替换前先把 {{/}} 换成临时占位符，替换完成后还原原样——保证变量注入与否
+    时 LLM 收到的 prompt 完全一致，只有占位符本身被替换。
+    """
     valuable = {k: v for k, v in variables.items() if v is not None and str(v) != ""}
     if not valuable:
         return prompt
     if any(f"{{{k}}}" in prompt for k in valuable):
+        escaped = prompt.replace("{{", "\x01").replace("}}", "\x02")
         try:
-            return prompt.format(**valuable)
+            return escaped.format(**valuable).replace("\x01", "{{").replace("\x02", "}}")
         except (ValueError, KeyError):
             pass  # prompt 自带未配对花括号等情况 → 降级为追加段落
     lines = "\n".join(f"- {k}: {v}" for k, v in valuable.items())
@@ -338,6 +344,7 @@ async def chat(agent_id: int, body: ChatRequest, session: Session = Depends(get_
             raise HTTPException(status_code=400, detail="会话已归档，请新建会话")
     except Exception:
         lock.release()
+        conv_lock_release(cid)
         raise
 
     async def event_generator():
@@ -349,6 +356,7 @@ async def chat(agent_id: int, body: ChatRequest, session: Session = Depends(get_
                 yield _sse(event, data)
         finally:
             lock.release()
+            conv_lock_release(cid)
 
     return StreamingResponse(
         event_generator(),

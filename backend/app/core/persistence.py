@@ -39,6 +39,28 @@ def _resolve_sqlite_path(url: str) -> str:
     return str(Path(raw).resolve())
 
 
+async def close_saver() -> None:
+    """关闭当前 checkpointer 的底层 aiosqlite 连接（进程退出或事件循环重建时调用）。
+
+    调研结论：langgraph-checkpoint-sqlite 3.x 的 AsyncSqliteSaver 无公开 close()，
+    但底层连接挂在公有属性 conn 上（aiosqlite.Connection.close 为 async，会先排空
+    队列再关闭并停掉 worker 线程，安全）。清理失败仅记日志，靠 aiosqlite daemon
+    线程兜底，不阻断进程退出。
+    """
+    global _saver, _saver_loop
+    saver = _saver
+    _saver = None
+    _saver_loop = None
+    if saver is None:
+        return
+    try:
+        await saver.conn.close()
+    except Exception:
+        logger.warning(
+            "关闭 checkpointer 连接失败（依赖 aiosqlite daemon 线程兜底）", exc_info=True
+        )
+
+
 async def get_saver() -> "AsyncSqliteSaver":
     """AsyncSqliteSaver 模块级单例（首次调用 setup() 建 checkpoint 表）。
 
@@ -55,6 +77,9 @@ async def get_saver() -> "AsyncSqliteSaver":
         loop = asyncio.get_running_loop()
         if _saver is not None and _saver_loop is loop:
             return _saver
+        # P2-1 事件循环变化：旧 saver 绑定旧循环不可再用，先关闭旧连接再重建
+        if _saver is not None:
+            await close_saver()
         import aiosqlite
         from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 

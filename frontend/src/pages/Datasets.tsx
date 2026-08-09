@@ -735,7 +735,7 @@ export default function Datasets() {
       return (
         <FadeContent blur duration={700}>
           <div className="page-header">
-            <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)} style={{ marginBottom: 16 }}>
+            <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/datasets")} style={{ marginBottom: 16 }}>
               返回
             </Button>
           </div>
@@ -747,7 +747,7 @@ export default function Datasets() {
     return (
       <FadeContent blur duration={700} threshold={0.05}>
         <div className="page-header">
-          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)} style={{ marginBottom: 16 }}>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/datasets")} style={{ marginBottom: 16 }}>
             返回
           </Button>
           <GradientText

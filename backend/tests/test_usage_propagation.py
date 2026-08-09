@@ -5,7 +5,9 @@
 若子层调用缺失 → 需要在 factory/workflows 透传 config。
 """
 import asyncio
+import logging
 
+import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -13,7 +15,7 @@ from sqlmodel import Session
 
 from conftest import _FakeToolCallingChatModel, make_agent, make_provider
 from app.core.agents.factory import agent_config, agent_input, build_agent
-from app.core.usage import UsageCallbackHandler
+from app.core.usage import COST_PER_MTOKEN, UsageCallbackHandler, _merge_pricing_json, cost_for
 from app.core.workflows import _safe_tool_name, load_workflow_supervisor
 from app.db import engine
 from app.models import Workflow
@@ -127,3 +129,67 @@ def test_workflow_sub_agent_calls_counted_by_top_level_handler(client, monkeypat
     assert sub_model.invoke_count == 1
     assert len(handler.calls) == 3
     assert sum(1 for c in handler.calls if c["error"] == "") == 3
+
+
+# ---------------------------------------------------------------------------
+# P2 COST_PRICING_JSON 校验：非法项忽略 + warning，合法项生效，cost_for 不抛错
+# ---------------------------------------------------------------------------
+@pytest.fixture()
+def _restore_pricing():
+    saved = dict(COST_PER_MTOKEN)
+    yield
+    COST_PER_MTOKEN.clear()
+    COST_PER_MTOKEN.update(saved)
+
+
+def test_pricing_json_bad_values_ignored_valid_merge(caplog, _restore_pricing):
+    """字符串价格/负数被忽略 + warning；合法项正常合并覆盖；cost_for 不抛错。"""
+    COST_PER_MTOKEN["p2-custom"] = {"input": 1.0, "output": 2.0}
+    with caplog.at_level(logging.WARNING, logger="app.core.usage"):
+        _merge_pricing_json(
+            '{"p2-custom": {"input": "abc", "output": -5}, "p2-extra": {"input": 0.5, "output": 3}}'
+        )
+    # 非法项被忽略：p2-custom 价格保持原值
+    assert COST_PER_MTOKEN["p2-custom"] == {"input": 1.0, "output": 2.0}
+    # 合法项生效
+    assert COST_PER_MTOKEN["p2-extra"] == {"input": 0.5, "output": 3}
+    # cost_for 按合法项计算，不抛错
+    assert cost_for("p2-extra", 1_000_000, 1_000_000) == pytest.approx(3.5)
+    assert cost_for("p2-custom", 0, 0) == 0.0
+    warnings = [r.message for r in caplog.records]
+    assert any("p2-custom].input 非法" in str(m) for m in warnings)
+    assert any("p2-custom].output 为负数" in str(m) for m in warnings)
+
+
+def test_pricing_json_partial_keys_optional(caplog, _restore_pricing):
+    """input/output 键可选：只给 input 时 output 沿用内置/既有值。"""
+    COST_PER_MTOKEN["p2-partial"] = {"input": 9.0, "output": 9.0}
+    with caplog.at_level(logging.WARNING, logger="app.core.usage"):
+        _merge_pricing_json('{"p2-partial": {"input": 0.1}}')
+    assert COST_PER_MTOKEN["p2-partial"] == {"input": 0.1, "output": 9.0}
+    assert cost_for("p2-partial", 2_000_000, 0) == pytest.approx(0.2)
+
+
+def test_pricing_json_non_dict_ignored_with_warning(caplog, _restore_pricing):
+    """整体非对象（数组/标量）→ 忽略 + warning，不改变现有定价。"""
+    before = dict(COST_PER_MTOKEN)
+    with caplog.at_level(logging.WARNING, logger="app.core.usage"):
+        _merge_pricing_json("[1, 2, 3]")
+    assert COST_PER_MTOKEN == before
+    assert any("应为 JSON 对象" in r.message for r in caplog.records)
+
+
+def test_pricing_json_model_value_not_object_ignored(caplog, _restore_pricing):
+    """模型价格为非对象（如字符串）→ 忽略该模型 + warning。"""
+    with caplog.at_level(logging.WARNING, logger="app.core.usage"):
+        _merge_pricing_json('{"p2-str": "1.5"}')
+    assert "p2-str" not in COST_PER_MTOKEN
+    assert any("p2-str] 应为对象" in r.message for r in caplog.records)
+
+
+def test_pricing_json_invalid_json_ignored(caplog, _restore_pricing):
+    """整体 JSON 无法解析 → 忽略 + error（沿用既有行为）。"""
+    before = dict(COST_PER_MTOKEN)
+    with caplog.at_level(logging.ERROR, logger="app.core.usage"):
+        _merge_pricing_json("{broken")
+    assert COST_PER_MTOKEN == before

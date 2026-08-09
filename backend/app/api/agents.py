@@ -1,8 +1,10 @@
 import json
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import Session, select
+from sqlalchemy import text as sa_text
+from sqlmodel import Session, delete, select
 
 from ..core.agents.factory import (
     agent_answer,
@@ -12,12 +14,24 @@ from ..core.agents.factory import (
 )
 from ..core.llm_factory import build_llm, resolve_reasoning
 from ..core.exc import exc_message
+from ..core.persistence import get_saver
 from ..core.tools.loader import load_tools_context
 from ..db import get_session
-from ..models import Agent, Dataset, Provider, Tool, Workflow
+from ..models import (
+    Agent,
+    Conversation,
+    Dataset,
+    EvalRun,
+    LLMCallLog,
+    PromptVersion,
+    Provider,
+    Tool,
+    Workflow,
+)
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, ChatRequest
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+logger = logging.getLogger(__name__)
 
 
 def _check_tools(session: Session, tool_ids: list[int]) -> None:
@@ -114,7 +128,7 @@ def update_agent(agent_id: int, body: AgentUpdate, session: Session = Depends(ge
 
 
 @router.delete("/{agent_id}")
-def delete_agent(agent_id: int, session: Session = Depends(get_session)):
+async def delete_agent(agent_id: int, session: Session = Depends(get_session)):
     row = session.get(Agent, agent_id)
     if not row:
         raise HTTPException(status_code=404, detail="agent not found")
@@ -129,6 +143,27 @@ def delete_agent(agent_id: int, session: Session = Depends(get_session)):
             status_code=400,
             detail=f"agent 正被 Workflow（{'、'.join(wf_refs[:5])}）引用，请先解绑",
         )
+    # P2-2 级联清理（旧库无 FK 兜底，新库 FK 双写无害）：
+    # 会话先归档（active=False，保留消息历史）并删除其 checkpointer 线程（try/except 兜底），
+    # 再显式删除 evalrun / promptversion / llmcalllog（llmcalllog 无 agent 外键，新库也需显式删）
+    conversations = session.exec(
+        select(Conversation).where(Conversation.agent_id == agent_id)
+    ).all()
+    for conv in conversations:
+        conv.active = False
+        session.add(conv)
+        try:
+            saver = await get_saver()
+            await saver.adelete_thread(str(conv.id))
+        except Exception as exc:
+            logger.warning("删除会话 %s 的 checkpoint 失败: %s", conv.id, exc)
+    session.exec(delete(EvalRun).where(EvalRun.agent_id == agent_id))
+    session.exec(delete(PromptVersion).where(PromptVersion.agent_id == agent_id))
+    # 旧库可能无 llmcalllog 表，先探测再删
+    if session.exec(
+        sa_text("SELECT name FROM sqlite_master WHERE type='table' AND name='llmcalllog'")
+    ).first():
+        session.exec(delete(LLMCallLog).where(LLMCallLog.agent_id == agent_id))
     session.delete(row)
     session.commit()
     return {"ok": True}

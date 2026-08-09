@@ -19,13 +19,45 @@ COST_PER_MTOKEN: dict[str, dict[str, float]] = {
     "bge-m3": {"input": 0.0, "output": 0.0},
 }
 
-_pricing_json = os.environ.get("COST_PRICING_JSON")
-if _pricing_json:
+
+def _merge_pricing_json(env_value: str | None) -> None:
+    """把 COST_PRICING_JSON 内容合并进定价表，逐项校验合法性。
+
+    - 整体非对象（JSON 数组/标量）→ 忽略 + warning；
+    - 每个模型的 input/output 必须是 int/float 且 ≥0，非法项忽略 + warning，
+      合法项照常覆盖合并（input/output 键可选）。
+    """
+    if not env_value:
+        return
     try:
-        for key, prices in json.loads(_pricing_json).items():
-            COST_PER_MTOKEN[key] = {**COST_PER_MTOKEN.get(key, {}), **prices}
+        parsed = json.loads(env_value)
     except Exception:
         logger.error("COST_PRICING_JSON 解析失败，忽略覆盖", exc_info=True)
+        return
+    if not isinstance(parsed, dict):
+        logger.warning("COST_PRICING_JSON 应为 JSON 对象，忽略覆盖")
+        return
+    for key, prices in parsed.items():
+        if not isinstance(prices, dict):
+            logger.warning("COST_PRICING_JSON[%s] 应为对象，已忽略该模型", key)
+            continue
+        cleaned: dict[str, float] = {}
+        for price_key in ("input", "output"):
+            value = prices.get(price_key)
+            if value is None:
+                continue   # 键可选
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                logger.warning("COST_PRICING_JSON[%s].%s 非法（非数字），已忽略: %r", key, price_key, value)
+                continue
+            if value < 0:
+                logger.warning("COST_PRICING_JSON[%s].%s 为负数，已忽略: %r", key, price_key, value)
+                continue
+            cleaned[price_key] = value
+        if cleaned:
+            COST_PER_MTOKEN[key] = {**COST_PER_MTOKEN.get(key, {}), **cleaned}
+
+
+_merge_pricing_json(os.environ.get("COST_PRICING_JSON"))
 
 
 def cost_for(model: str, prompt_tokens: int, completion_tokens: int) -> float:

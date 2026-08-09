@@ -3,7 +3,7 @@ import json
 import logging
 
 from fastapi import HTTPException
-from sqlmodel import Session, select
+from sqlmodel import Session, select, update
 
 from ...models import Dataset, DatasetDocument, DocumentSegment, KeywordIndex, Provider
 from .embeddings import build_cache_embedding
@@ -267,6 +267,12 @@ def retrieve(
         k = 5
     k = max(1, k)   # 负数/0 收敛到 1，防非法值
     threshold = cfg.get("score_threshold") if score_threshold is None else score_threshold
+    if threshold is not None:
+        # P2 配置容错：字符串/非法阈值强转 float，转换失败视为未配置（不过滤），避免检索 500
+        try:
+            threshold = float(threshold)
+        except (TypeError, ValueError):
+            threshold = None
     recall = max(2 * k, 1)   # 双路召回放大 top_k×2
 
     if method == "keyword":
@@ -318,17 +324,16 @@ def retrieve(
     for it in items:
         it.pop("parent_id", None)
 
-    # hit_count 累计（独立短会话，避免把调用方会话中未提交的写操作一并提交）
+    # hit_count 原子累计（独立短会话，避免把调用方会话中未提交的写操作一并提交；
+    # 单条 UPDATE 参数化一次执行，替代读-改-写，避免并发检索互相覆盖）
     if items:
         try:
             with Session(bind=session.get_bind()) as count_session:
-                segs = count_session.exec(
-                    select(DocumentSegment).where(
-                        DocumentSegment.id.in_([it["segment_id"] for it in items])
-                    )
-                ).all()
-                for seg in segs:
-                    seg.hit_count += 1
+                count_session.execute(
+                    update(DocumentSegment)
+                    .where(DocumentSegment.id.in_([it["segment_id"] for it in items]))
+                    .values(hit_count=DocumentSegment.hit_count + 1)
+                )
                 count_session.commit()
         except Exception as exc:
             # P1-3 命中统计失败绝不拖垮检索：仅记 warning，命中数丢几次可接受

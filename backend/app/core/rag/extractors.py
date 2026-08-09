@@ -7,9 +7,15 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTS = {".txt", ".md", ".pdf", ".docx", ".pptx", ".xlsx"}
 
+# 解析后文本产出上限（约 5MB 字符）：防止超大文本撑爆内存/embedding 批次
+MAX_EXTRACT_CHARS = 5_000_000
+
 
 def extract_text(filename: str, raw: bytes) -> str:
-    """按扩展名提取纯文本；未知后缀或解析异常抛 ValueError（中文错误信息，含文件名）。"""
+    """按扩展名提取纯文本；未知后缀或解析异常抛 ValueError（中文错误信息，含文件名）。
+
+    P2 解析结果超过 MAX_EXTRACT_CHARS 时抛 ValueError 提示减小文件或分段处理。
+    """
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
         raise ValueError(
@@ -20,20 +26,24 @@ def extract_text(filename: str, raw: bytes) -> str:
         if ext in (".txt", ".md"):
             # 编码回退：先 utf-8 strict，失败再 gbk（replace 兜底），与 datasets.py 一致
             try:
-                return raw.decode("utf-8")
+                text = raw.decode("utf-8")
             except UnicodeDecodeError:
-                return raw.decode("gbk", errors="replace")
-        if ext == ".pdf":
-            return _extract_pdf(raw)
-        if ext == ".docx":
-            return _extract_docx(raw)
-        if ext == ".pptx":
-            return _extract_pptx(raw)
-        return _extract_xlsx(raw)
+                text = raw.decode("gbk", errors="replace")
+        elif ext == ".pdf":
+            text = _extract_pdf(raw)
+        elif ext == ".docx":
+            text = _extract_docx(raw)
+        elif ext == ".pptx":
+            text = _extract_pptx(raw)
+        else:
+            text = _extract_xlsx(raw)
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError(f"文件解析失败: {filename} - {exc}") from exc
+    if len(text) > MAX_EXTRACT_CHARS:
+        raise ValueError("解析后文本过大（超过 500 万字符），请减小文件或分段处理")
+    return text
 
 
 def _extract_pdf(raw: bytes) -> str:

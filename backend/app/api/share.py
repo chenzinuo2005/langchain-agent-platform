@@ -76,6 +76,11 @@ def _sse_data(data: dict) -> str:
 
 def _rate_limit(token: str) -> None:
     now = time.monotonic()
+    # P2-1 防无界增长：条目超 1000 时顺带清理 60 秒前的过期条目（简单扫描）
+    if len(_share_last_ts) > 1000:
+        expired = [t for t, ts in _share_last_ts.items() if now - ts >= 60]
+        for t in expired:
+            _share_last_ts.pop(t, None)
     last = _share_last_ts.get(token)
     if last is not None and now - last < 0.5:
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")

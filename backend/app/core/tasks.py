@@ -74,11 +74,17 @@ async def _handle_index_doc(payload: dict) -> dict:
 
 @register_handler("index_dataset")
 async def _handle_index_dataset(payload: dict) -> dict:
-    """全库（部分文档）索引：动态 import 复用 datasets._run_index_docs。"""
+    """全库（部分文档）索引：动态 import 复用 datasets._run_index_docs。
+
+    P2 空库重建（doc_ids 为空）：与同步路径「documents: 0 成功」对齐，
+    直接返回 {"indexed": 0} 由 worker 置 succeeded，不再置 failed。
+    """
     dataset_id = payload.get("dataset_id")
     doc_ids = list(payload.get("doc_ids") or [])
-    if dataset_id is None or not doc_ids:
-        raise ValueError("index_dataset 缺少 dataset_id/doc_ids")
+    if dataset_id is None:
+        raise ValueError("index_dataset 缺少 dataset_id")
+    if not doc_ids:
+        return {"indexed": 0}
     from app.api.datasets import _run_index_docs
 
     # P1-4 数据集级锁（外层 async 侧持锁）：与 API 同步索引互斥，防并发重建互相覆盖

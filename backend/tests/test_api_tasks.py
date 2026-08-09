@@ -171,6 +171,16 @@ def test_async_reindex_missing_doc_404(client):
     assert client.post(f"/api/datasets/{ds['id']}/documents/999/reindex?async=true").status_code == 404
 
 
+def test_async_reindex_empty_dataset_succeeds(client):
+    """P2: 空库全量重建（doc_ids 为空）→ 终态 succeeded（与同步路径 documents:0 成功对齐），不再 failed。"""
+    ds = _mk_economy_dataset(client)
+    resp = client.post(f"/api/datasets/{ds['id']}/reindex?async=true")
+    assert resp.status_code == 200
+    task = _wait_task(resp.json()["task_id"])
+    assert task.status == "succeeded"
+    assert json.loads(task.result_json) == {"indexed": 0}
+
+
 def test_async_upload_index_failure_marks_task_failed(client):
     """high_quality 库 provider_id 指向不存在的 provider → 文档索引 failed →
     index_doc 异步任务终态必须 failed 且 error 非空、result_json 含失败文档数。"""

@@ -479,10 +479,18 @@ def preview_document(
         cfg = {**cfg, **body.index_config}
     content = body.content if body.content is not None else doc.content
     try:
-        chunks = preview_chunks(content, cfg)
+        result = preview_chunks(content, cfg)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"chunks": chunks, "total": len(chunks)}
+    # P2 parent_chunk 启用时 preview_chunks 返回两级结构（chunks=子块，parents=父块）
+    if isinstance(result, dict):
+        return {
+            "chunks": result["chunks"],
+            "total": len(result["chunks"]),
+            "parents": result["parents"],
+        }
+    # 未启用：保持旧响应形状（字节兼容）
+    return {"chunks": result, "total": len(result)}
 
 
 @router.post("/{dataset_id}/documents/{doc_id}/reindex")
@@ -673,6 +681,10 @@ def dataset_retrieve(
         and method == "hybrid"
     ):
         method = "keyword"
+    # P2 与 retriever 生效逻辑对齐：fusion 非法/缺失一律回落 rrf，回显按实际生效值
+    fusion = cfg.get("fusion")
+    if fusion not in ("rrf", "minmax"):
+        fusion = "rrf"
     config_used = {
         "search_method": method,
         "top_k": body.top_k if body.top_k is not None else cfg.get("top_k", 5),
@@ -681,7 +693,7 @@ def dataset_retrieve(
             if body.score_threshold is not None
             else cfg.get("score_threshold")
         ),
-        "fusion": cfg.get("fusion", "rrf"),   # P0-4 实际生效融合方式
+        "fusion": fusion,   # P0-4 实际生效融合方式
     }
     return RetrieveOut(
         query=body.query,

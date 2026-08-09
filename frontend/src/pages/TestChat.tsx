@@ -6,6 +6,7 @@ import {
   Form,
   Input,
   InputNumber,
+  message,
   Modal,
   Popconfirm,
   Select,
@@ -277,8 +278,9 @@ export default function TestChat() {
     if (!id) return;
     try {
       await api(`/api/conversations/${id}`, { method: "DELETE" });
-    } catch {
-      /* 删除失败也继续本地清理 */
+    } catch (e) {
+      message.error(`删除失败：${(e as Error).message}`);
+      return;
     }
     restoreTokenRef.current++;
     setConversations((prev) => prev.filter((c) => c.id !== id));

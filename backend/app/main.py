@@ -33,6 +33,10 @@ _WORKFLOW_IO_FILE = Path(__file__).parent / "api" / "workflow_io.py"
 async def lifespan(_: FastAPI):
     init_db()
     yield
+    # 函数内 import 避免循环依赖（persistence 不 import main，但 core 侧无依赖更稳）
+    from .core.persistence import close_saver
+
+    await close_saver()
 
 
 app = FastAPI(title="Agent Platform", lifespan=lifespan)

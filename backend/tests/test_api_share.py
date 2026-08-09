@@ -419,3 +419,24 @@ def test_share_meta_rate_limit_429(client, fake_chat_llm):
     token = _publish(client, agent["id"])["share_url"].split("/")[-1]
     assert client.get(f"/api/share/{token}").status_code == 200
     assert client.get(f"/api/share/{token}").status_code == 429
+
+
+def test_share_rate_limit_table_expiry_cleanup(client, fake_chat_llm):
+    """P2-1 限流表清理：条目超 1000 时自动清除 60 秒前的过期条目，防止无界增长。"""
+    import app.api.share as share_mod
+    share_mod._share_last_ts.clear()
+    try:
+        p = make_provider(client)
+        agent = make_agent(client, p["id"], name="限流表清理")
+        token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+        # 填充 1001 条 120 秒前的过期条目（超过阈值触发清理）
+        stale = time.monotonic() - 120
+        for i in range(1001):
+            share_mod._share_last_ts[f"stale-token-{i}"] = stale
+        resp = client.get(f"/api/share/{token}")
+        assert resp.status_code == 200
+        # 过期条目全部被清除，仅剩本次请求刚写入的 token 条目
+        assert len(share_mod._share_last_ts) == 1
+        assert list(share_mod._share_last_ts) == [token]
+    finally:
+        share_mod._share_last_ts.clear()

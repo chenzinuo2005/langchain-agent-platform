@@ -36,9 +36,9 @@ describe("parseSseFrames", () => {
     expect(rest).toBe(input);
   });
 
-  it("无 event 的块被跳过", () => {
+  it("无 event 块产出 event='' 帧", () => {
     const { frames } = parseSseFrames('data: {"a":1}\n\n');
-    expect(frames).toEqual([]);
+    expect(frames).toEqual([{ event: "", data: '{"a":1}' }]);
   });
 
   it("无 data 的块被跳过", () => {
@@ -115,9 +115,20 @@ describe("readSseStream", () => {
     await expect(readSseStream(resp, vi.fn())).rejects.toThrow("响应无内容");
   });
 
-  it("data 非法 JSON 时抛出解析错误", async () => {
-    const resp = streamResponse(["event: token\ndata: not-json\n\n"]);
-    await expect(readSseStream(resp, vi.fn())).rejects.toThrow(SyntaxError);
+  it("data 非法 JSON 时跳过该帧并继续流", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const onFrame = vi.fn();
+      await readSseStream(
+        streamResponse(['event: token\ndata: not-json\n\nevent: token\ndata: {"b":2}\n\n']),
+        onFrame
+      );
+      expect(onFrame).toHaveBeenCalledTimes(1);
+      expect(onFrame.mock.calls[0]).toEqual(["token", { b: 2 }]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("abort signal 取消底层读取并结束", async () => {

@@ -1,4 +1,5 @@
 """聊天域测试（P0-1 会话持久化 + P1-5 变量注入）。"""
+import asyncio
 import json
 
 import pytest
@@ -28,7 +29,7 @@ def clean_chat_domain():
 
 
 def _set_agent_variables(client, agent_id, defs):
-    """agents.py 创建接口暂不序列化 variables（第 1 轮遗留），直接写库构造变量定义。"""
+    """创建接口已支持 variables 序列化（P1-5 已修复）；此处直接写库补变量定义，便于测试。"""
     with Session(engine) as session:
         row = session.get(Agent, agent_id)
         row.variables_json = json.dumps(defs, ensure_ascii=False)
@@ -418,3 +419,53 @@ def test_chat_variables_format_fallback(client, monkeypatch):
     assert resp.status_code == 200
     assert "当前用户变量" in resp.text
     assert "- customer_name: 王五" in resp.text
+
+
+def test_chat_variables_double_braces_json_example(client, monkeypatch):
+    """P2-1 双花括号保护：JSON 示例 {{...}} 不被 str.format 折叠，只替换占位符本身。"""
+    p = make_provider(client)
+    agent = make_agent(
+        client, p["id"], name="JSON转义Agent",
+        system_prompt='请输出 {{"a":1}}，客户是{name}',
+    )
+    _set_agent_variables(client, agent["id"], [{"name": "name", "label": "名字", "required": False}])
+    _count_echo(client, monkeypatch)
+    resp = client.post(
+        f"/api/chat/{agent['id']}",
+        json={"message": "你好", "variables": {"name": "张三"}},
+    )
+    assert resp.status_code == 200
+    # 拼接 token 事件还原模型收到的实际内容（SSE data 为 JSON 转义，须解码后断言）
+    content = ""
+    for line in resp.text.splitlines():
+        if line.startswith("data: "):
+            payload = json.loads(line[len("data: "):])
+            if "content" in payload:
+                content += payload["content"]
+    # JSON 示例保持 {{"a":1}} 不被折叠（若被折叠则 `{{` 变成单花括号），占位符正常替换
+    assert '请输出 {{"a":1}}，客户是张三' in content
+
+
+# ---------------------------------------------------------------------------
+# P2-1 会话锁条目释放（防锁表无界增长）
+# ---------------------------------------------------------------------------
+def test_conv_lock_release_removes_entry():
+    """释放后锁条目从 dict 消失，再次获取可重建新锁。"""
+    import app.core.locks as locks_mod
+
+    async def _main():
+        cid = 42
+        lock = locks_mod.conv_lock_for(cid)
+        assert cid in locks_mod._conv_locks
+        assert lock is locks_mod._conv_locks[cid][0]
+        locks_mod.conv_lock_release(cid)
+        assert cid not in locks_mod._conv_locks
+        # 再次获取 → 新建锁可正常使用
+        locks_mod.conv_lock_for(cid)
+        assert cid in locks_mod._conv_locks
+
+    locks_mod._conv_locks.clear()
+    try:
+        asyncio.run(_main())
+    finally:
+        locks_mod._conv_locks.clear()
