@@ -1,17 +1,23 @@
 import asyncio
 import json
+import logging
 import re
+import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from langchain_core.tools import BaseTool, StructuredTool
 from sqlmodel import Session
 
-from ..models import Agent, Provider, Workflow
+from ..models import Agent, LLMCallLog, Provider, Trace, Workflow
 from .agents.factory import agent_answer, agent_input, build_agent, plan_display
 from .exc import exc_message
 from .llm_factory import build_llm, resolve_reasoning
 from .tools.loader import load_tools_context
+from .usage import cost_for
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SUPERVISOR_PROMPT = (
     "你是多 Agent 任务编排器。根据用户的总体目标，把任务拆解并派遣给最合适的专家助手。\n"
@@ -61,6 +67,54 @@ def _sub_agent_description(agent: Agent, tool_descs: str) -> str:
         + extra
         + "。你是一个可独立完成整个子任务的专家助手：收到任务后直接执行并返回最终结果。"
     )
+
+
+def persist_workflow_trace(
+    session: Session,
+    workflow: Workflow,
+    orch: Agent,
+    handler,
+    status: str,
+    error: str,
+    total_latency_ms: int,
+) -> None:
+    """workflow 流结束（done/error）后写 Trace + LLMCallLog（P0-2 埋点）。
+
+    target_type="workflow"、target_id=wf.id、mode=编排器推理模式；token 汇总 +
+    cost 按 cost_for 逐条累加。调用方负责 try/except：写库失败仅 warning 不崩主流程。
+    """
+    prompt_tokens = sum(c.get("prompt_tokens", 0) for c in handler.calls)
+    completion_tokens = sum(c.get("completion_tokens", 0) for c in handler.calls)
+    trace = Trace(
+        request_id=uuid.uuid4().hex,
+        target_type="workflow",
+        target_id=workflow.id,
+        mode=orch.reasoning_mode,
+        status=status,
+        error=(error or "")[:2000],
+        total_latency_ms=total_latency_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cost=sum(
+            cost_for(c.get("model", ""), c.get("prompt_tokens", 0), c.get("completion_tokens", 0))
+            for c in handler.calls
+        ),
+    )
+    session.add(trace)
+    session.flush()
+    for call in handler.calls:
+        session.add(
+            LLMCallLog(
+                trace_id=trace.id,
+                agent_id=orch.id,
+                model=call.get("model", ""),
+                prompt_tokens=call.get("prompt_tokens", 0),
+                completion_tokens=call.get("completion_tokens", 0),
+                latency_ms=call.get("latency_ms", 0),
+                error=(call.get("error", "") or "")[:1000],
+            )
+        )
+    session.commit()
 
 
 @asynccontextmanager

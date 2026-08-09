@@ -28,6 +28,9 @@ MIGRATIONS = {
         ("level", "INTEGER NOT NULL DEFAULT 0"),
         ("enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ],
+    "evalrun": [
+        ("prompt_version", "INTEGER"),
+    ],
 }
 
 TABLES = {
@@ -109,6 +112,7 @@ TABLES = {
             id INTEGER PRIMARY KEY,
             agent_id INTEGER NOT NULL,
             judge_provider_id INTEGER,
+            prompt_version INTEGER,
             status VARCHAR NOT NULL DEFAULT 'pending',
             dataset_json VARCHAR NOT NULL DEFAULT '[]',
             scores_json VARCHAR NOT NULL DEFAULT '[]',

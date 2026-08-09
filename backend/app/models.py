@@ -180,6 +180,7 @@ class EvalRun(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     agent_id: int = Field(foreign_key="agent.id", ondelete="CASCADE")
     judge_provider_id: int | None = None
+    prompt_version: int | None = None          # P1-7 评测时替换为历史 prompt 版本（compare）
     status: str = "pending"                    # pending | running | succeeded | failed
     dataset_json: str = "[]"                   # [{question, reference?}]
     scores_json: str = "[]"                    # [{question, score, latency_ms, reply, error?}]

@@ -52,6 +52,18 @@ async def _handle_index_dataset(payload: dict) -> dict:
     return {"dataset_id": dataset_id, "documents": len(doc_ids)}
 
 
+@register_handler("eval_run")
+async def _handle_eval_run(payload: dict) -> dict:
+    """评测任务：动态 import eval.run_eval_run（避免模块级循环 import）。"""
+    eval_run_id = payload.get("eval_run_id")
+    if eval_run_id is None:
+        raise ValueError("eval_run 缺少 eval_run_id")
+    from app.api.eval import run_eval_run
+
+    await run_eval_run(int(eval_run_id))
+    return {"eval_run_id": eval_run_id, "completed": True}
+
+
 class TaskWorker:
     """先写 DB（pending）再入队，worker 串行执行并回写状态；队列满则任务置 failed。"""
 

@@ -14,7 +14,7 @@ from ..core.llm_factory import build_llm, resolve_reasoning
 from ..core.exc import exc_message
 from ..core.tools.loader import load_tools_context
 from ..db import get_session
-from ..models import Agent, Provider, Tool, Workflow
+from ..models import Agent, Dataset, Provider, Tool, Workflow
 from ..schemas import AgentCreate, AgentOut, AgentUpdate, ChatRequest
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
@@ -185,3 +185,175 @@ async def test_agent(agent_id: int, body: ChatRequest, session: Session = Depend
             return {"reply": agent_answer(agent.reasoning_mode, result)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"agent run failed: {exc_message(exc)}")
+
+
+# ---------------------------------------------------------------------------
+# P1-6 导入导出
+# ---------------------------------------------------------------------------
+def _agent_meta(row: Agent) -> dict:
+    """Agent 元信息（不含 provider/tools 细节），workflow 导出复用。"""
+    return {
+        "name": row.name,
+        "description": row.description,
+        "reasoning_mode": row.reasoning_mode,
+        "system_prompt": row.system_prompt,
+        "max_iterations": row.max_iterations,
+        "temperature": row.temperature,
+        "reasoning_effort": row.reasoning_effort,
+        "variables": json.loads(row.variables_json or "[]"),
+    }
+
+
+@router.get("/{agent_id}/export")
+def export_agent(agent_id: int, session: Session = Depends(get_session)):
+    """导出 Agent 配置（不含 api_key / enabled / 发布状态），供跨环境迁移。"""
+    row = session.get(Agent, agent_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="agent not found")
+    provider = session.get(Provider, row.provider_id)
+    tools = []
+    for tid in json.loads(row.tool_ids or "[]"):
+        tool = session.get(Tool, tid)
+        if not tool:
+            continue   # 工具已被删除时防御性跳过，不拖垮导出
+        tools.append(
+            {
+                "name": tool.name,
+                "tool_type": tool.tool_type,
+                "config_json": json.loads(tool.config_json or "{}"),
+            }
+        )
+    return {
+        "schema_version": 1,
+        "type": "agent",
+        "name": row.name,
+        "description": row.description,
+        "system_prompt": row.system_prompt,
+        "reasoning_mode": row.reasoning_mode,
+        "variables": json.loads(row.variables_json or "[]"),
+        "max_iterations": row.max_iterations,
+        "temperature": row.temperature,
+        "reasoning_effort": row.reasoning_effort,
+        "provider": {
+            "name": provider.name if provider else "",
+            "provider_type": provider.provider_type if provider else "custom",
+            "base_url": provider.base_url if provider else "",
+            "model_name": provider.model_name if provider else "",
+        },
+        "tools": tools,
+    }
+
+
+def _match_provider(session: Session, payload: object) -> Provider:
+    """按 (base_url, model_name, provider_type) 匹配现有 Provider；失败 409 中文并列出缺失项。"""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=409, detail="导入数据中 provider 格式不合法")
+    name = str(payload.get("name") or "").strip()
+    base_url = str(payload.get("base_url") or "").strip()
+    model_name = str(payload.get("model_name") or "").strip()
+    provider_type = payload.get("provider_type") or "custom"
+    missing = [
+        label
+        for label, val in (("name", name), ("base_url", base_url), ("model_name", model_name))
+        if not val
+    ]
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail="请先配置对应模型 Provider（name/base_url/model_name），当前缺少：" + "、".join(missing),
+        )
+    existing = session.exec(
+        select(Provider).where(
+            Provider.base_url == base_url,
+            Provider.model_name == model_name,
+            Provider.provider_type == provider_type,
+        )
+    ).first()
+    if not existing:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"未找到匹配的模型 Provider（name={name}、base_url={base_url}、"
+                f"model_name={model_name}），请先配置对应模型 Provider（name/base_url/model_name）"
+            ),
+        )
+    return existing
+
+
+def _match_or_create_tool(session: Session, item: object) -> Tool:
+    """工具按 (name, tool_type) 查重：已有则复用（不更新配置），否则新建（enabled=True）。"""
+    if not isinstance(item, dict):
+        raise HTTPException(status_code=400, detail="工具定义必须是对象")
+    name = (item.get("name") or "").strip()
+    tool_type = item.get("tool_type") or ""
+    if not name or tool_type not in ("builtin", "mcp", "openapi", "dataset"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"工具定义不合法（name={name!r}, tool_type={tool_type!r}），无法导入",
+        )
+    existing = session.exec(
+        select(Tool).where(Tool.name == name, Tool.tool_type == tool_type)
+    ).first()
+    if existing:
+        return existing   # 同名同类型复用，不更新配置
+    config = item.get("config_json") or {}
+    if not isinstance(config, dict):
+        raise HTTPException(status_code=400, detail=f"工具「{name}」的 config_json 必须是对象")
+    if tool_type == "dataset":
+        dataset_id = config.get("dataset_id")
+        if not isinstance(dataset_id, int) or not session.get(Dataset, dataset_id):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"工具「{name}」引用的知识库不存在（dataset_id={dataset_id}），"
+                    "请先导入对应知识库"
+                ),
+            )
+    tool = Tool(
+        name=name,
+        description=item.get("description") or "",
+        tool_type=tool_type,
+        config_json=json.dumps(config, ensure_ascii=False),
+        enabled=True,
+    )
+    session.add(tool)
+    session.flush()   # 事务内取 id，最终随 Agent 一次 commit，失败整体回滚
+    return tool
+
+
+@router.post("/import")
+def import_agent(body: dict, session: Session = Depends(get_session)):
+    """导入 Agent（P1-6）：Provider 匹配 + Tool 查重复用 + 创建 Agent，单事务失败回滚。"""
+    try:
+        if body.get("schema_version") != 1:
+            raise HTTPException(status_code=400, detail="不支持的 schema_version（当前仅支持 1）")
+        if body.get("type") != "agent":
+            raise HTTPException(status_code=400, detail="导入类型必须是 agent")
+
+        provider = _match_provider(session, body.get("provider"))
+        raw_tools = body.get("tools") or []
+        if not isinstance(raw_tools, list):
+            raise HTTPException(status_code=400, detail="tools 必须是数组")
+        tool_ids = [_match_or_create_tool(session, item).id for item in raw_tools]
+
+        agent = Agent(
+            name=body.get("name") or "导入Agent",
+            description=body.get("description") or "",
+            system_prompt=body.get("system_prompt") or "",
+            reasoning_mode=body.get("reasoning_mode") or "tool_calling",
+            provider_id=provider.id,
+            tool_ids=json.dumps(tool_ids),
+            max_iterations=body.get("max_iterations") or 10,
+            temperature=body.get("temperature"),
+            reasoning_effort=body.get("reasoning_effort"),
+            variables_json=json.dumps(body.get("variables") or [], ensure_ascii=False),
+        )
+        session.add(agent)
+        session.commit()
+        session.refresh(agent)
+        return {"id": agent.id, "name": agent.name}
+    except HTTPException:
+        session.rollback()   # 失败整体回滚（含已 flush 的新建工具）
+        raise

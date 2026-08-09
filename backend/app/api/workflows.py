@@ -1,17 +1,21 @@
 import json
+import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
 
-from ..core.workflows import load_workflow_supervisor
+from ..core.workflows import load_workflow_supervisor, persist_workflow_trace
 from ..core.agents.factory import plan_display
 from ..core.exc import exc_message
+from ..core.usage import build_usage_handler
 from ..db import get_session
 from ..models import Agent, Workflow
 from ..schemas import ChatRequest, WorkflowCreate, WorkflowOut, WorkflowUpdate
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
+logger = logging.getLogger(__name__)
 
 
 def _to_out(row: Workflow) -> WorkflowOut:
@@ -124,11 +128,16 @@ async def run_workflow(workflow_id: int, body: ChatRequest, session: Session = D
         graph_input = {"messages": msgs}
 
     async def event_generator():
+        # P0-2 埋点：usage handler 随 astream config 传播，流结束（done/error）后写 Trace + LLMCallLog
+        handler = build_usage_handler()
+        start = time.monotonic()
+        status = "failed"
+        error = ""
         try:
             async with load_workflow_supervisor(wf, session) as supervisor:
                 async for _ns, mode_name, value in supervisor.astream(
                     graph_input,
-                    {"recursion_limit": wf.max_iterations * 3 + 10},
+                    {"recursion_limit": wf.max_iterations * 3 + 10, "callbacks": [handler]},
                     stream_mode=["messages", "updates"],
                     subgraphs=True,
                 ):
@@ -213,9 +222,20 @@ async def run_workflow(workflow_id: int, body: ChatRequest, session: Session = D
                                                 )
                                         except Exception:
                                             pass   # 解析失败降级为普通 tool_result，不抛错
+            status = "success"
             yield _sse("done", {})
         except Exception as exc:
-            yield _sse("error", {"message": exc_message(exc)})
+            error = exc_message(exc)
+            yield _sse("error", {"message": error})
+        finally:
+            # 写库失败仅 warning，绝不影响 SSE 主流程
+            try:
+                persist_workflow_trace(
+                    session, wf, orch, handler, status, error,
+                    int((time.monotonic() - start) * 1000),
+                )
+            except Exception:
+                logger.warning("workflow 链路数据落库失败", exc_info=True)
 
     return StreamingResponse(
         event_generator(),
