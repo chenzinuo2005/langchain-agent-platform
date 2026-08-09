@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 
 from sqlmodel import Session, select, update
 
+from app.core.rag.locks import dataset_lock_for
 from app.db import engine
-from app.models import DatasetDocument, Task
+from app.models import DatasetDocument, EvalRun, Task
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,9 @@ async def _handle_index_doc(payload: dict) -> dict:
         raise ValueError("index_doc 缺少 dataset_id/doc_id")
     from app.api.datasets import _run_index
 
-    await asyncio.to_thread(_run_index, dataset_id, doc_id)
+    # P1-4 数据集级锁（外层 async 侧持锁）：与 API 同步索引互斥，防并发重建互相覆盖
+    async with dataset_lock_for(dataset_id):
+        await asyncio.to_thread(_run_index, dataset_id, doc_id)
     # 索引内部失败仅置文档 failed 不抛错，此处兜底：文档 failed → task 也 failed
     _check_indexed_docs([doc_id])
     return {"dataset_id": dataset_id, "doc_id": doc_id, "indexed": True}
@@ -78,7 +81,9 @@ async def _handle_index_dataset(payload: dict) -> dict:
         raise ValueError("index_dataset 缺少 dataset_id/doc_ids")
     from app.api.datasets import _run_index_docs
 
-    await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
+    # P1-4 数据集级锁（外层 async 侧持锁）：与 API 同步索引互斥，防并发重建互相覆盖
+    async with dataset_lock_for(dataset_id):
+        await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
     # 任一文档索引 failed → 整个全库重建任务置 failed
     _check_indexed_docs(doc_ids)
     return {"dataset_id": dataset_id, "documents": len(doc_ids)}
@@ -115,7 +120,7 @@ class TaskWorker:
         self._task = asyncio.create_task(self._worker_loop(), name="task-worker")
 
     def _cleanup_leftover(self) -> None:
-        """服务重启兜底：遗留 pending/running 任务置 failed。
+        """服务重启兜底：遗留 pending/running 任务置 failed，并联动清理遗留评测任务。
 
         同步执行并在入队前完成，避免竞态误伤刚入队的新任务。
         """
@@ -130,6 +135,14 @@ class TaskWorker:
                 session.commit()
         except Exception:
             logger.error("启动时清理遗留任务失败", exc_info=True)
+        try:
+            # 协作契约：清理评测域遗留 pending/running 的 EvalRun
+            #（函数内部 import 避免模块级循环依赖；函数自身同步且吞错）
+            from app.api.eval import mark_stale_eval_runs
+
+            mark_stale_eval_runs()
+        except Exception:
+            logger.error("启动时清理遗留评测任务失败", exc_info=True)
 
     async def shutdown(self) -> None:
         """取消 worker（不等待队列排空，重启兜底由 start() 清理覆盖）。"""
@@ -167,6 +180,21 @@ class TaskWorker:
             task.finished_at = datetime.now(timezone.utc)
             session.commit()
             logger.error("任务队列已满，task_id=%s 置 failed", task.id)
+            return task
+        # P1-7 协作契约兜底：eval.py 先落 EvalRun(pending) 再入队；本进程首次启动 worker 时，
+        # ensure_started → _cleanup_leftover → mark_stale_eval_runs 会把刚创建的 run 误置 failed。
+        # 同步路径下 worker 尚未处理，这里把该 run 还原为 pending（随后由 worker 正常置 running）。
+        if task_type == "eval_run" and payload.get("eval_run_id") is not None:
+            run = session.get(EvalRun, int(payload["eval_run_id"]))
+            if run is not None:
+                try:
+                    session.refresh(run)   # 强制读库：清理在独立会话提交，内存实例可能过期
+                except Exception:
+                    run = None
+            if run is not None and run.status == "failed" and run.scores_json in ("", "[]"):
+                run.status = "pending"
+                session.add(run)
+                session.commit()
         return task
 
     async def _worker_loop(self) -> None:
@@ -180,26 +208,36 @@ class TaskWorker:
                 self._queue.task_done()
 
     async def _run_task(self, task_id: int) -> None:
-        """取行 → running + started_at → 执行 → succeeded/failed + 结果/错误 + finished_at。"""
+        """取行 → running + started_at → 解析 payload → 执行 → succeeded/failed。"""
         try:
             with Session(engine) as session:
                 task = session.get(Task, task_id)
                 if task is None:
                     logger.error("任务不存在 task_id=%s", task_id)
                     return
+                # 会话内快照，避免会话关闭后 detached 实例懒加载报错
+                task_type = task.type
+                payload_raw = task.payload_json or "{}"
                 task.status = "running"
                 task.started_at = datetime.now(timezone.utc)
                 session.commit()
-                payload = json.loads(task.payload_json or "{}")
         except Exception:
             logger.error("任务置 running 失败 task_id=%s", task_id, exc_info=True)
             return
+        # P1-1 先置 running 再解析 payload：解析失败/异常一律走 _finish 置 failed，
+        # 绝不 return 卡死 running（payload 非法时 worker 必须给出终态）
         try:
-            result = await self._run(task.type, payload)
+            payload = json.loads(payload_raw)
+        except Exception as exc:
+            logger.error("任务 payload 解析失败 task_id=%s: %s", task_id, exc)
+            self._finish(task_id, status="failed", error=f"payload 解析失败: {exc}")
+            return
+        try:
+            result = await self._run(task_type, payload)
             self._finish(task_id, status="succeeded", result=result)
         except TaskIndexFailed as exc:
             # 文档索引失败兜底：task 置 failed，result_json 回写失败文档数，error 取首条文档错误
-            logger.error("任务文档索引失败 task_id=%s type=%s: %s", task_id, task.type, exc)
+            logger.error("任务文档索引失败 task_id=%s type=%s: %s", task_id, task_type, exc)
             self._finish(
                 task_id,
                 status="failed",
@@ -207,7 +245,7 @@ class TaskWorker:
                 error=str(exc)[:500],
             )
         except Exception as exc:
-            logger.error("任务失败 task_id=%s type=%s: %s", task_id, task.type, exc)
+            logger.error("任务失败 task_id=%s type=%s: %s", task_id, task_type, exc)
             self._finish(task_id, status="failed", error=str(exc)[:2000])
 
     def _finish(self, task_id: int, status: str, result=None, error: str = "") -> None:
@@ -219,10 +257,17 @@ class TaskWorker:
                     return
                 task.status = status
                 if result is not None:
-                    task.result_json = (
-                        result if isinstance(result, str)
-                        else json.dumps(result, ensure_ascii=False)
-                    )
+                    try:
+                        task.result_json = (
+                            result if isinstance(result, str)
+                            else json.dumps(result, ensure_ascii=False)
+                        )
+                    except Exception as exc:
+                        # P1-1 结果序列化失败 → 降级写 failed，不抛错不丢终态
+                        logger.error("任务结果序列化失败 task_id=%s: %s", task_id, exc)
+                        status = "failed"
+                        task.status = "failed"
+                        error = (error or "") + f"结果序列化失败: {exc}"
                 if error:
                     task.error = error
                 task.finished_at = datetime.now(timezone.utc)

@@ -6,9 +6,10 @@ import time
 import pytest
 from langchain_core.messages import AIMessage
 from sqlalchemy import text
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from conftest import make_agent, make_provider
+from app.api.eval import mark_stale_eval_runs
 from app.core.tasks import TaskWorker, _handlers
 from app.db import engine
 from app.models import Agent, EvalRun, Provider, Task
@@ -226,6 +227,91 @@ def test_eval_item_failure_recorded_and_continues(client, monkeypatch):
     assert body["summary"]["finished"] == 2
     assert body["items"][0]["error"]
     assert body["items"][1]["error"]
+
+
+def test_mark_stale_eval_runs_marks_pending_and_running_failed(client):
+    """P1-1：重启兜底 —— 遗留 pending/running 的 EvalRun 置 failed，succeeded 不动。"""
+    with Session(engine) as session:
+        provider_id, agent_id = _seed_agent(session)
+        pending = EvalRun(agent_id=agent_id, status="pending", dataset_json="[]")
+        running = EvalRun(agent_id=agent_id, status="running", dataset_json="[]")
+        done = EvalRun(agent_id=agent_id, status="succeeded", dataset_json="[]")
+        session.add_all([pending, running, done])
+        session.commit()
+        ids = {pending.id, running.id, done.id}
+    mark_stale_eval_runs()
+    with Session(engine) as session:
+        rows = session.exec(select(EvalRun).where(EvalRun.id.in_(ids))).all()
+        statuses = {r.id: r.status for r in rows}
+    assert statuses[pending.id] == "failed"
+    assert statuses[running.id] == "failed"
+    assert statuses[done.id] == "succeeded"
+
+
+def test_eval_reference_too_long_rejected(client):
+    """P1-2：reference 超长（>20000 字符）被 pydantic max_length 校验拒绝。
+
+    FastAPI 请求体校验失败返回 422（main.py 未注册 RequestValidationError 处理器，
+    非本轮改动范围，故为 422 而非 400；question 超长同路径）。
+    """
+    p = make_provider(client)
+    agent = make_agent(client, p["id"])
+    resp = client.post(
+        "/api/eval-runs",
+        json={
+            "agent_id": agent["id"],
+            "items": [{"question": "q", "reference": "参" * 20001}],
+        },
+    )
+    assert resp.status_code == 422
+    # 超长 question 同样被拒（对齐既有 20000 上限）
+    resp = client.post(
+        "/api/eval-runs",
+        json={"agent_id": agent["id"], "items": [{"question": "问" * 20001}]},
+    )
+    assert resp.status_code == 422
+
+
+def test_eval_dataset_size_limit_400(client):
+    """P1-2：数据集序列化总长 >5MB → 400 中文提示（100 条 × 2 万字 ≈ 6MB）。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"])
+    items = [{"question": "问" * 20000} for _ in range(100)]
+    resp = client.post("/api/eval-runs", json={"agent_id": agent["id"], "items": items})
+    assert resp.status_code == 400
+    assert "5MB" in resp.json()["detail"]
+
+
+def test_eval_reply_truncated_to_10000(client, monkeypatch):
+    """P1-2：agent 返回超长回答 → 落库 reply 截断 10000 字符（score/reason 同风格截断）。"""
+    fake = _EvalFakeLLM(agent_reply="很" * 20000)
+    monkeypatch.setattr("app.api.eval.build_llm", lambda *a, **k: fake)
+    p = make_provider(client)
+    agent = make_agent(client, p["id"])
+    resp = client.post(
+        "/api/eval-runs", json={"agent_id": agent["id"], "items": [{"question": "q1"}]}
+    )
+    body = _wait_eval_run(client, resp.json()["id"])
+    assert body["status"] == "succeeded"
+    assert len(body["items"][0]["reply"]) == 10000
+
+
+def test_eval_judge_score_parse_failure_degrades(client, monkeypatch):
+    """P1-3：judge 返回字符串分数（"8.5"）→ 该题 score=0 + reason=分数解析失败 + error 标记，
+    且不污染整轮（run 终态 succeeded）。"""
+    fake = _EvalFakeLLM(judge_json='{"score": "8.5", "reason": "不错"}')
+    monkeypatch.setattr("app.api.eval.build_llm", lambda *a, **k: fake)
+    p = make_provider(client)
+    agent = make_agent(client, p["id"])
+    resp = client.post(
+        "/api/eval-runs", json={"agent_id": agent["id"], "items": [{"question": "q1"}]}
+    )
+    body = _wait_eval_run(client, resp.json()["id"])
+    assert body["status"] == "succeeded"
+    item = body["items"][0]
+    assert item["score"] == 0
+    assert item["reason"] == "分数解析失败"
+    assert item["error"]
 
 
 # ---------------------------------------------------------------------------

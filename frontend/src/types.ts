@@ -138,6 +138,7 @@ export interface DatasetSegmentItem {
   chunk_index: number;
   content: string;
   tokens: number;
+  enabled: boolean;
 }
 
 export interface SegmentListOut {

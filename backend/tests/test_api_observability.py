@@ -207,3 +207,19 @@ def test_summary_aggregation(client):
     # days 过滤：只看最近 1 天 → 只剩 2 条
     body = client.get("/api/observability/summary", params={"days": 1}).json()
     assert body["totals"]["runs"] == 2
+
+
+def test_summary_empty_db(client):
+    """summary 空库：items 空数组、totals 全零（无 trace 时聚合不报错）。"""
+    body = client.get("/api/observability/summary").json()
+    assert body["days"] == 7
+    assert body["items"] == []
+    assert body["totals"] == {
+        "agent_id": None,
+        "runs": 0,
+        "success": 0,
+        "failed": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost": 0.0,
+    }

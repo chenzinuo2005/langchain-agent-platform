@@ -39,7 +39,7 @@ def test_agent_export_shape(client):
         reasoning_mode="tool_calling", tool_ids=[tool["id"]],
         max_iterations=5, temperature=0.2, reasoning_effort="low",
     )
-    _set_variables(agent["id"], [{"key": "name", "label": "用户名"}])
+    _set_variables(agent["id"], [{"name": "用户名", "label": "用户名"}])
     exported = client.get(f"/api/agents/{agent['id']}/export").json()
     assert exported["schema_version"] == 1
     assert exported["type"] == "agent"
@@ -47,7 +47,7 @@ def test_agent_export_shape(client):
     assert exported["description"] == "客服描述"
     assert exported["system_prompt"] == "你是客服"
     assert exported["reasoning_mode"] == "tool_calling"
-    assert exported["variables"] == [{"key": "name", "label": "用户名"}]
+    assert exported["variables"] == [{"name": "用户名", "label": "用户名"}]
     assert exported["max_iterations"] == 5
     assert exported["temperature"] == 0.2
     assert exported["reasoning_effort"] == "low"
@@ -84,7 +84,7 @@ def test_agent_export_import_roundtrip(client):
         client, p["id"], name="客服Agent", description="客服描述", system_prompt="你是客服",
         tool_ids=[tool["id"]], max_iterations=5, temperature=0.2, reasoning_effort="low",
     )
-    _set_variables(agent["id"], [{"key": "name", "label": "用户名"}])
+    _set_variables(agent["id"], [{"name": "用户名", "label": "用户名"}])
     exported = client.get(f"/api/agents/{agent['id']}/export").json()
 
     # 删除原 agent 与工具后导入（模拟跨环境迁移）
@@ -102,7 +102,7 @@ def test_agent_export_import_roundtrip(client):
     assert new_agent["reasoning_effort"] == "low"
     # variables 经再次导出回读校验（GET 列表/详情接口不暴露 variables 字段，属既有行为）
     re_export = client.get(f"/api/agents/{new_agent['id']}/export").json()
-    assert re_export["variables"] == [{"key": "name", "label": "用户名"}]
+    assert re_export["variables"] == [{"name": "用户名", "label": "用户名"}]
     # 工具被重建并绑定
     assert len(new_agent["tool_ids"]) == 1
     new_tool = client.get(f"/api/tools/{new_agent['tool_ids'][0]}").json()
@@ -207,6 +207,55 @@ def test_agent_import_validation(client):
     assert resp.status_code == 400
 
 
+def test_agent_import_type_validation(client):
+    """P1-3 反序列化类型校验：reasoning_mode/temperature/max_iterations/variables 非法 → 400 中文。"""
+    p = make_provider(client)
+    base = {
+        "schema_version": 1, "type": "agent", "name": "类型Agent",
+        "provider": {"name": p["name"], "provider_type": "custom",
+                     "base_url": p["base_url"], "model_name": p["model_name"]},
+        "tools": [],
+    }
+
+    # reasoning_mode 不在白名单 → 400
+    resp = client.post("/api/agents/import", json={**base, "reasoning_mode": "hacker"})
+    assert resp.status_code == 400
+    assert "reasoning_mode" in resp.json()["detail"]
+
+    # temperature 为字符串 → 400
+    resp = client.post("/api/agents/import", json={**base, "temperature": "0.5"})
+    assert resp.status_code == 400
+    assert "temperature" in resp.json()["detail"]
+    # temperature=None 合法
+    resp = client.post("/api/agents/import", json={**base, "temperature": None})
+    assert resp.status_code == 200, resp.text
+
+    # max_iterations 非整数 → 400；越界 → 400
+    resp = client.post("/api/agents/import", json={**base, "max_iterations": "abc"})
+    assert resp.status_code == 400
+    assert "max_iterations" in resp.json()["detail"]
+    resp = client.post("/api/agents/import", json={**base, "max_iterations": 0})
+    assert resp.status_code == 400
+    resp = client.post("/api/agents/import", json={**base, "max_iterations": 51})
+    assert resp.status_code == 400
+
+    # variables 非 list → 400；元素非 dict → 400；元素缺字符串 name → 400
+    resp = client.post("/api/agents/import", json={**base, "variables": "x"})
+    assert resp.status_code == 400
+    resp = client.post("/api/agents/import", json={**base, "variables": [["a"]]})
+    assert resp.status_code == 400
+    resp = client.post("/api/agents/import", json={**base, "variables": [{"label": "无名"}]})
+    assert resp.status_code == 400
+    # 合法 variables → 导入成功（含 name 字符串）
+    resp = client.post(
+        "/api/agents/import",
+        json={**base, "variables": [{"name": "客户名", "label": "客户名", "required": True}]},
+    )
+    assert resp.status_code == 200, resp.text
+    imported = client.get(f"/api/agents/{resp.json()['id']}").json()
+    assert imported["variables"] == [{"name": "客户名", "label": "客户名", "required": True}]
+
+
 # ---------------------------------------------------------------------------
 # workflow 导出
 # ---------------------------------------------------------------------------
@@ -221,7 +270,7 @@ def test_workflow_export_shape(client):
                       reasoning_effort="medium", tool_ids=[tool["id"]])
     child = make_agent(client, p["id"], name="子专家", description="子描述",
                        system_prompt="你是专家", max_iterations=4, tool_ids=[tool["id"]])
-    _set_variables(orch["id"], [{"key": "topic", "label": "主题"}])
+    _set_variables(orch["id"], [{"name": "主题", "label": "主题"}])
     wf = client.post("/api/workflows", json={
         "name": "调研流程", "description": "流程描述",
         "orchestrator_agent_id": orch["id"], "child_agent_ids": [child["id"]],
@@ -239,7 +288,7 @@ def test_workflow_export_shape(client):
     assert exported["orchestrator"] == {
         "name": "编排者", "description": "", "reasoning_mode": "plan_execute",
         "system_prompt": "你是编排者", "max_iterations": 8, "temperature": 0.3,
-        "reasoning_effort": "medium", "variables": [{"key": "topic", "label": "主题"}],
+        "reasoning_effort": "medium", "variables": [{"name": "主题", "label": "主题"}],
     }
     assert "provider" not in exported["orchestrator"]
     assert "tools" not in exported["orchestrator"]
@@ -362,3 +411,27 @@ def test_workflow_import_validation(client):
     })
     assert resp.status_code == 400
     assert "同名" in resp.json()["detail"]
+
+
+def test_workflow_import_int_validation(client):
+    """P1-3：max_iterations / max_sub_agent_calls 非数字 → 400 中文；0 是合法值。"""
+    p = make_provider(client)
+    make_agent(client, p["id"], name="a")
+    base = {
+        "schema_version": 1, "type": "workflow", "name": "数字校验",
+        "orchestrator": {"name": "a"}, "children": [], "tools": [],
+    }
+    resp = client.post("/api/workflows/import", json={**base, "max_iterations": "abc"})
+    assert resp.status_code == 400
+    assert "max_iterations" in resp.json()["detail"]
+    resp = client.post("/api/workflows/import", json={**base, "max_sub_agent_calls": [1]})
+    assert resp.status_code == 400
+    assert "max_sub_agent_calls" in resp.json()["detail"]
+    # 0 不再被 or 吞掉：显式 0 → 落库 0（非法值之外的边界语义）
+    resp = client.post(
+        "/api/workflows/import", json={**base, "max_iterations": 0, "max_sub_agent_calls": 0}
+    )
+    assert resp.status_code == 200, resp.text
+    new_wf = client.get(f"/api/workflows/{resp.json()['id']}").json()
+    assert new_wf["max_iterations"] == 0
+    assert new_wf["max_sub_agent_calls"] == 0

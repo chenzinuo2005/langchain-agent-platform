@@ -11,6 +11,7 @@ from sqlmodel import Session, delete, func, select
 from ..core.exc import exc_message
 from ..core.rag.extractors import extract_text, has_meaningful_text
 from ..core.rag.indexer import index_document, preview_chunks, refresh_dataset_stats
+from ..core.rag.locks import dataset_lock_for
 from ..core.rag.retriever import retrieve as rag_retrieve
 from ..db import engine, get_session
 from ..models import Dataset, DatasetDocument, DocumentSegment, KeywordIndex, Provider, Tool
@@ -49,7 +50,7 @@ DEFAULT_RETRIEVE_CONFIG = {
     "search_method": "hybrid",
     "top_k": 5,
     "score_threshold": 0.3,
-    "rerank": {"enabled": False, "provider_id": None, "model_name": None},
+    "rerank": {"enabled": False, "model": "bge-reranker-v2-m3", "top_n": 30},
 }
 
 
@@ -125,18 +126,7 @@ def _doc_out(row: DatasetDocument) -> dict:
     ).model_dump()
 
 
-# 进程内按 dataset_id 串行化索引重建（dict 由单事件循环访问，无需额外锁保护）
-_dataset_locks: dict[int, asyncio.Lock] = {}
-
-
-def _lock_for(dataset_id: int) -> asyncio.Lock:
-    lock = _dataset_locks.get(dataset_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _dataset_locks[dataset_id] = lock
-    return lock
-
-
+# 数据集级锁由共享模块 core/rag/locks.py 提供（API 与 tasks.py worker 共用同一把锁）
 def _run_index(dataset_id: int, doc_id: int) -> None:
     """独立 Session 内同步索引单文档（供 asyncio.to_thread 调用）。"""
     with Session(engine) as session:
@@ -214,7 +204,7 @@ def get_dataset(dataset_id: int, session: Session = Depends(get_session)):
 async def update_dataset(
     dataset_id: int, body: DatasetUpdate, session: Session = Depends(get_session)
 ):
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         dataset = session.get(Dataset, dataset_id)
         if not dataset:
             raise HTTPException(status_code=404, detail="dataset not found")
@@ -253,7 +243,7 @@ async def update_dataset(
 
 @router.delete("/{dataset_id}")
 async def delete_dataset(dataset_id: int, session: Session = Depends(get_session)):
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         dataset = session.get(Dataset, dataset_id)
         if not dataset:
             raise HTTPException(status_code=404, detail="dataset not found")
@@ -339,7 +329,8 @@ async def upload_document(
             content = raw.decode("gbk", errors="replace")
     else:
         try:
-            content = extract_text(filename, raw)
+            # P1-5 文档解析是 CPU/IO 密集操作，放线程池避免阻塞事件循环
+            content = await asyncio.to_thread(extract_text, filename, raw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if not has_meaningful_text(content):
@@ -377,7 +368,7 @@ async def upload_document(
             session, "index_doc", {"dataset_id": dataset_id, "doc_id": doc.id}
         )
         return {"task_id": task.id, "status": task.status}
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         await asyncio.to_thread(_run_index, dataset_id, doc.id)
     session.refresh(doc)
     return _doc_out(doc)
@@ -414,7 +405,7 @@ async def create_text_document(
             session, "index_doc", {"dataset_id": dataset_id, "doc_id": doc.id}
         )
         return {"task_id": task.id, "status": task.status}
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         await asyncio.to_thread(_run_index, dataset_id, doc.id)
     session.refresh(doc)
     return _doc_out(doc)
@@ -452,7 +443,7 @@ def update_document(
 async def delete_document(
     dataset_id: int, doc_id: int, session: Session = Depends(get_session)
 ):
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         doc = session.get(DatasetDocument, doc_id)
         if not doc or doc.dataset_id != dataset_id:
             raise HTTPException(status_code=404, detail="document not found")
@@ -512,7 +503,7 @@ async def reindex_document(
             session, "index_doc", {"dataset_id": dataset_id, "doc_id": doc_id}
         )
         return {"task_id": task.id, "status": task.status}
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         await asyncio.to_thread(_run_index, dataset_id, doc_id)
     session.refresh(doc)
     return _doc_out(doc)
@@ -537,7 +528,7 @@ async def reindex_dataset(
             session, "index_dataset", {"dataset_id": dataset_id, "doc_ids": doc_ids}
         )
         return {"task_id": task.id, "status": task.status}
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
     return {"ok": True, "documents": len(doc_ids)}
 
@@ -584,6 +575,7 @@ def list_segments(
             chunk_index=r.position,
             content=r.content,
             tokens=r.token_count,
+            enabled=r.enabled,
         ).model_dump()
         for r in rows
     ]
@@ -600,7 +592,7 @@ async def update_segment(
     """P1-1 切片启停（锁内更新）。"""
     if body.enabled is None:
         raise HTTPException(status_code=400, detail="enabled 不能为空")
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         seg = session.get(DocumentSegment, segment_id)
         if not seg or seg.dataset_id != dataset_id:
             raise HTTPException(status_code=404, detail="segment not found")
@@ -624,7 +616,7 @@ async def delete_segment(
 ):
     """P1-1 删除切片（锁内）：删 segment + 关联 keywordindex 行（含级联子段），
     重算 doc.chunk_count（子段数）并刷新库统计。"""
-    async with _lock_for(dataset_id):
+    async with dataset_lock_for(dataset_id):
         seg = session.get(DocumentSegment, segment_id)
         if not seg or seg.dataset_id != dataset_id:
             raise HTTPException(status_code=404, detail="segment not found")

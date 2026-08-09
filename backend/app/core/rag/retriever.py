@@ -8,18 +8,10 @@ from sqlmodel import Session, select
 from ...models import Dataset, DatasetDocument, DocumentSegment, KeywordIndex, Provider
 from .embeddings import build_cache_embedding
 from .keyword import bm25_score, extract_keywords
-from .reranker import rerank
+from .reranker import DEFAULT_RERANKER_MODEL, rerank
 from .store import cosine_search
 
 logger = logging.getLogger("app.rag.retriever")
-
-DEFAULT_RETRIEVE_CONFIG = {
-    "search_method": "hybrid",
-    "top_k": 5,
-    "score_threshold": 0.3,
-    "fusion": "rrf",   # P0-4 融合方式：rrf | minmax（旧库缺省按 rrf 兜底）
-    "rerank": {"enabled": False, "model": "bge-reranker-v2-m3", "top_n": 30},
-}
 
 
 def _minmax_norm(scores: dict[int, float]) -> dict[int, float]:
@@ -227,8 +219,10 @@ def _rerank_items(query: str, items: list[dict], cfg: dict, top_k: int) -> list[
         rr_top_n = max(1, int(rc.get("top_n") or 30))
     except (TypeError, ValueError):
         rr_top_n = 30
+    # P1-2 模型名透传：新结构 model 键优先，旧结构 model_name 兜底，空值用默认模型
+    model = rc.get("model") or rc.get("model_name") or DEFAULT_RERANKER_MODEL
     try:
-        return rerank(query, items, top_n=rr_top_n, keep=top_k)
+        return rerank(query, items, top_n=rr_top_n, keep=top_k, model=model)
     except Exception as exc:
         logger.warning("rerank 不可用，已降级跳过：%s", exc)
         return items
@@ -326,13 +320,17 @@ def retrieve(
 
     # hit_count 累计（独立短会话，避免把调用方会话中未提交的写操作一并提交）
     if items:
-        with Session(bind=session.get_bind()) as count_session:
-            segs = count_session.exec(
-                select(DocumentSegment).where(
-                    DocumentSegment.id.in_([it["segment_id"] for it in items])
-                )
-            ).all()
-            for seg in segs:
-                seg.hit_count += 1
-            count_session.commit()
+        try:
+            with Session(bind=session.get_bind()) as count_session:
+                segs = count_session.exec(
+                    select(DocumentSegment).where(
+                        DocumentSegment.id.in_([it["segment_id"] for it in items])
+                    )
+                ).all()
+                for seg in segs:
+                    seg.hit_count += 1
+                count_session.commit()
+        except Exception as exc:
+            # P1-3 命中统计失败绝不拖垮检索：仅记 warning，命中数丢几次可接受
+            logger.warning("hit_count 累计失败，已忽略（不影响检索结果）：%s", exc)
     return items

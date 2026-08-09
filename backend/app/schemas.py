@@ -302,3 +302,4 @@ class SegmentListItem(BaseModel):
     chunk_index: int
     content: str
     tokens: int
+    enabled: bool = True   # P1-6 切片启停状态（前端渲染禁用标记）

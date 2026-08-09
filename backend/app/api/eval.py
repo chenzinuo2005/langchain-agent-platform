@@ -9,7 +9,8 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlmodel import Session, select
+from sqlalchemy import text as sa_text
+from sqlmodel import Session, select, update
 
 from ..core.agents.factory import agent_answer, agent_input, build_agent
 from ..core.exc import exc_message
@@ -23,6 +24,8 @@ router = APIRouter(tags=["eval"])
 logger = logging.getLogger(__name__)
 
 MAX_ITEMS = 100   # 单次评测条目上限（防烧 token，队列串行执行）
+MAX_REPLY_LENGTH = 10000   # 候选回答落库截断长度（与 score/reason/error 截断风格一致）
+MAX_DATASET_BYTES = 5 * 1024 * 1024   # 评测数据集序列化总长上限（5MB，防超大 payload 撑爆内存/DB）
 
 JUDGE_SYSTEM_PROMPT = (
     "你是评测员。根据问题、参考答案与候选回答，评估候选回答的质量并打分。"
@@ -32,7 +35,7 @@ JUDGE_SYSTEM_PROMPT = (
 
 class EvalItem(BaseModel):
     question: str = Field(..., min_length=1, max_length=20000)
-    reference: str | None = None
+    reference: str | None = Field(default=None, max_length=20000)
 
 
 class EvalRunCreate(BaseModel):
@@ -76,6 +79,10 @@ def _validate_items(items: list[EvalItem]) -> None:
         raise HTTPException(status_code=400, detail="评测条目不能为空")
     if len(items) > MAX_ITEMS:
         raise HTTPException(status_code=400, detail=f"评测条目数不能超过 {MAX_ITEMS} 条")
+    # 序列化总长限制：100 条 × 2 万字的多字节输入也可能超过 5MB
+    size = len(json.dumps([i.model_dump() for i in items], ensure_ascii=False).encode("utf-8"))
+    if size > MAX_DATASET_BYTES:
+        raise HTTPException(status_code=400, detail="评测数据集过大，序列化后不能超过 5MB")
 
 
 def _create_and_enqueue(
@@ -95,6 +102,37 @@ def _create_and_enqueue(
     session.refresh(run)
     get_worker().enqueue(session, "eval_run", {"eval_run_id": run.id})
     return run
+
+
+def mark_stale_eval_runs() -> None:
+    """服务重启兜底：遗留 pending/running 的 EvalRun 置 failed（独立 Session，吞错）。
+
+    tasks.py 的 TaskWorker._cleanup_leftover 会在启动/入队前同步调用（并行 agent 已承诺接入），
+    与遗留 Task 置 failed 同批完成，避免重启后评测状态卡死在 pending/running。
+    注意：EvalRun 模型未定义 error 列（models.py 不在本轮改动范围），若库表已存在该列
+    （后续迁移可能补充）则一并回写"服务重启中断"，否则仅置 failed——错误文案由对应
+    Task.error 承载（_cleanup_leftover 已回写），GET /api/eval-runs/{id} 会透出 task.error。
+    """
+    try:
+        with Session(engine) as session:
+            session.execute(
+                update(EvalRun)
+                .where(EvalRun.status.in_(["pending", "running"]))
+                .values(status="failed")
+            )
+            session.commit()
+            # 防御：表结构有 error 列才回写中断文案（SQLite PRAGMA 探测，无列则跳过）
+            cols = session.exec(sa_text("PRAGMA table_info(evalrun)")).all()
+            if any(row[1] == "error" for row in cols):
+                session.execute(
+                    sa_text(
+                        "UPDATE evalrun SET error = '服务重启中断' "
+                        "WHERE status = 'failed' AND (error IS NULL OR error = '')"
+                    )
+                )
+                session.commit()
+    except Exception:
+        logger.error("启动时清理遗留评测任务失败", exc_info=True)
 
 
 @router.post("/api/eval-runs")
@@ -253,7 +291,11 @@ def _parse_judge_output(resp) -> dict:
 
 
 async def _judge(judge_llm, question: str, reference: str | None, reply: str) -> dict:
-    """LLM-as-judge：固定 judge 模型，提示词给问题/参考/回答，期望 {"score": 0-10, "reason"}。"""
+    """LLM-as-judge：固定 judge 模型，提示词给问题/参考/回答，期望 {"score": 0-10, "reason"}。
+
+    解析失败 / 分数格式漂移（如 "8.5"）时降级返回 score=0 + reason，不抛异常——
+    单题格式问题记 error 项继续，不污染整轮评测。
+    """
     parts = [f"问题: {question}"]
     if reference:
         parts.append(f"参考答案: {reference}")
@@ -266,8 +308,12 @@ async def _judge(judge_llm, question: str, reference: str | None, reply: str) ->
     )
     out = _parse_judge_output(resp)
     if not out:
-        out = {"score": 0, "reason": "解析失败"}
-    score = int(out.get("score") or 0)
+        return {"score": 0, "reason": "解析失败"}
+    try:
+        score = int(out.get("score") or 0)
+    except (TypeError, ValueError):
+        # 分数格式漂移：降级为 0，该题记 error 项但不置整轮 failed
+        return {"score": 0, "reason": "分数解析失败", "error": "分数解析失败"}
     return {
         "score": max(0, min(score, 10)),
         "reason": str(out.get("reason") or "")[:500],
@@ -278,6 +324,7 @@ async def run_eval_run(eval_run_id: int) -> None:
     """评测任务执行体：独立 Session(engine)，逐题串行，每完成一题即写库。
 
     单题失败记录 error 项继续；全部结束 status=succeeded，存在失败项则 failed。
+    judge 分数解析降级仅记 error 项（带 error 标记），不置整轮 failed。
     致命错误（agent/provider 缺失等）置 failed 后向上抛（由任务队列回写 task.error）。
     """
     with Session(engine) as session:
@@ -364,7 +411,7 @@ async def run_eval_run(eval_run_id: int) -> None:
                     }
                     try:
                         result = await graph.ainvoke(agent_input(agent.reasoning_mode, question))
-                        reply = agent_answer(agent.reasoning_mode, result) or ""
+                        reply = (agent_answer(agent.reasoning_mode, result) or "")[:MAX_REPLY_LENGTH]
                         entry["reply"] = reply
                         entry["latency_ms"] = int((time.monotonic() - started) * 1000)
                         judged = await _judge(
@@ -372,6 +419,9 @@ async def run_eval_run(eval_run_id: int) -> None:
                         )
                         entry["score"] = judged["score"]
                         entry["reason"] = judged["reason"]
+                        if judged.get("error"):
+                            # judge 分数解析降级：该题记 error 项，不置整轮 failed
+                            entry["error"] = judged["error"][:1000]
                     except Exception as exc:
                         # 单题失败：记 error 项继续跑下一题
                         any_error = True

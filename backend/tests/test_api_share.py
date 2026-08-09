@@ -1,5 +1,6 @@
 """分享域测试（P0-3 发布/分享 + OpenAI 兼容端点）。"""
 import json
+import time
 
 import pytest
 from sqlalchemy import text as sa_text
@@ -199,7 +200,8 @@ def test_chat_completions_bearer_token(client, fake_chat_llm):
     )
     assert resp.status_code == 200
     assert resp.json()["choices"][0]["message"]["content"] == "成功回复"
-    # model 优先于 Authorization
+    # model 优先于 Authorization（限流间隔 500ms，两次请求需隔开）
+    time.sleep(0.51)
     resp = client.post(
         "/api/v1/chat/completions",
         headers={"Authorization": "Bearer bad-token"},
@@ -276,7 +278,8 @@ def test_chat_completions_variables(client, fake_chat_llm):
     )
     assert resp.status_code == 422
     assert "缺少必填变量" in resp.json()["detail"]
-    # 带 variables → 校验通过，fake LLM 正常返回 200
+    # 带 variables → 校验通过，fake LLM 正常返回 200（限流间隔 500ms，需隔开）
+    time.sleep(0.51)
     resp = client.post(
         "/api/v1/chat/completions",
         json={
@@ -287,3 +290,132 @@ def test_chat_completions_variables(client, fake_chat_llm):
     )
     assert resp.status_code == 200
     assert resp.json()["choices"][0]["message"]["content"] == "成功回复"
+
+
+# ---------------------------------------------------------------------------
+# P1-1 OpenAI 兼容错误掩蔽 / P1-2 滥用面（超长、条数、限流）
+# ---------------------------------------------------------------------------
+def _bad_tool_agent(client):
+    """带坏 MCP 工具的 agent：跑图必发 error 事件（复用聊天域既有错误路径）。"""
+    bad = client.post(
+        "/api/tools",
+        json={"name": "坏工具", "tool_type": "mcp", "config_json": {"transport": "sse"}},
+    ).json()
+    return make_agent(client, make_provider(client)["id"], name="坏工具Agent", tool_ids=[bad["id"]])
+
+
+def test_chat_completions_stream_error_masked_as_content_filter(client, fake_chat_llm):
+    """流式错误掩蔽：error 事件 → content_filter 帧 + [DONE]，不再发普通 stop。"""
+    agent = _bad_tool_agent(client)
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "你好"}], "stream": True},
+    )
+    assert resp.status_code == 200
+    body = resp.text
+    assert "content_filter" in body
+    assert "data: [DONE]" in body
+    # 错误路径不再出现普通 stop 帧
+    assert '"finish_reason": "stop"' not in body
+    # 不暴露内部错误细节
+    assert "坏工具" not in body
+    frames = [l for l in body.splitlines() if l.startswith("data: ")]
+    last_json = frames[-2][len("data: "):]
+    assert json.loads(last_json)["choices"][0]["finish_reason"] == "content_filter"
+
+
+def test_chat_completions_non_stream_error_502(client, fake_chat_llm):
+    """非流式错误：502 + OpenAI 兼容 error 结构（type=server_error）。"""
+    agent = _bad_tool_agent(client)
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "你好"}]},
+    )
+    assert resp.status_code == 502
+    err = resp.json()["error"]
+    assert err["type"] == "server_error"
+    assert err["message"]
+
+
+def test_share_chat_history_limit_400(client, fake_chat_llm):
+    """history 超过 50 条 → 400 中文。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="历史超限")
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    history = [{"role": "user", "content": f"第{i}条"} for i in range(51)]
+    resp = client.post(
+        f"/api/share/{token}/chat",
+        json={"message": "你好", "history": history},
+    )
+    assert resp.status_code == 400
+    assert "条数不能超过" in resp.json()["detail"]
+
+
+def test_share_chat_message_too_long_422(client, fake_chat_llm):
+    """ShareChatRequest.message 超 20000 字符 → 422（pydantic max_length）。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="超长Agent")
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    resp = client.post(
+        f"/api/share/{token}/chat",
+        json={"message": "x" * 20001},
+    )
+    assert resp.status_code == 422
+
+
+def test_chat_completions_messages_limit_400(client, fake_chat_llm):
+    """messages 条数 > 50 或单条 content > 20000 → 400 中文。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="消息超限")
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    # 条数超限
+    msgs = [{"role": "user", "content": f"第{i}条"} for i in range(51)]
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": msgs},
+    )
+    assert resp.status_code == 400
+    assert "条数不能超过" in resp.json()["detail"]
+    # 单条内容超长
+    time.sleep(0.51)
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "x" * 20001}]},
+    )
+    assert resp.status_code == 400
+    assert "长度不能超过" in resp.json()["detail"]
+
+
+def test_chat_completions_rate_limit_429(client, fake_chat_llm):
+    """completions（含 stream）连续调用 → 429；间隔后恢复。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="兼容限流")
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "你好"}]},
+    )
+    assert resp.status_code == 200
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "你好"}], "stream": True},
+    )
+    assert resp.status_code == 429
+    assert "请求过于频繁" in resp.json()["detail"]
+    time.sleep(0.51)
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "你好"}]},
+    )
+    assert resp.status_code == 200
+
+
+def test_share_meta_rate_limit_429(client, fake_chat_llm):
+    """GET /api/share/{token}（share_meta）同样限流。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="元信息限流")
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    assert client.get(f"/api/share/{token}").status_code == 200
+    assert client.get(f"/api/share/{token}").status_code == 429

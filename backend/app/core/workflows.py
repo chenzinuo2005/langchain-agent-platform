@@ -82,6 +82,11 @@ def persist_workflow_trace(
 
     target_type="workflow"、target_id=wf.id、mode=编排器推理模式；token 汇总 +
     cost 按 cost_for 逐条累加。调用方负责 try/except：写库失败仅 warning 不崩主流程。
+
+    P1-5 归因说明（已实测）：顶层 astream 的 callbacks 经 langgraph 的 config
+    contextvar 传播到子 Agent（工具内 graph.ainvoke）与编排器全部 LLM 调用，
+    handler.calls 已含子层调用；所有 LLM 调用统一归因到 orch.id（子调用按
+    agent 细分归因为可选优化，暂不实施）。
     """
     prompt_tokens = sum(c.get("prompt_tokens", 0) for c in handler.calls)
     completion_tokens = sum(c.get("completion_tokens", 0) for c in handler.calls)

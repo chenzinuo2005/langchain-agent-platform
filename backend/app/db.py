@@ -113,6 +113,12 @@ def init_db() -> None:
                 text("CREATE INDEX IF NOT EXISTS idx_trace_created_at ON trace(created_at)")
             )
             conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_llmcalllog_trace_id "
+                    "ON llmcalllog(trace_id)"
+                )
+            )
+            conn.execute(
                 text("CREATE INDEX IF NOT EXISTS idx_task_status ON task(status)")
             )
             conn.execute(

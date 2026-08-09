@@ -72,15 +72,41 @@ const VARIABLE_TYPES = [
 const EVAL_POLL_INTERVAL_MS = 2000;
 const EVAL_POLL_MAX_TIMES = 90;
 
+function splitCsvLine(line: string): string[] {
+  const fields: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      fields.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur);
+  return fields;
+}
+
 export function parseEvalCsv(text: string): { question: string; reference?: string }[] {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const rows = lines.map((line) => {
-    const idx = line.indexOf(",");
-    if (idx >= 0) {
-      const reference = line.slice(idx + 1).trim();
-      return { question: line.slice(0, idx).trim(), reference: reference || undefined };
-    }
-    return { question: line };
+    const fields = splitCsvLine(line);
+    const question = fields[0].trim();
+    const reference = fields.slice(1).join(",").trim();
+    return reference ? { question, reference } : { question };
   });
   if (rows.length > 0 && /^(question|题目|问题)(\s|$)/i.test(rows[0].question)) {
     rows.shift();
@@ -319,6 +345,8 @@ export default function Agents() {
 
   const closeEval = () => {
     evalPollToken.current++;
+    if (evalRunning) message.info("评测仍在后台执行，关闭窗口后任务将在后台继续完成");
+    setEvalRunning(false);
     setEvalOpen(false);
   };
 
@@ -349,9 +377,15 @@ export default function Agents() {
       });
       for (let i = 0; i < EVAL_POLL_MAX_TIMES; i++) {
         await new Promise((r) => setTimeout(r, EVAL_POLL_INTERVAL_MS));
-        if (token !== evalPollToken.current) return;
+        if (token !== evalPollToken.current) {
+          setEvalRunning(false);
+          return;
+        }
         const run = await api<EvalRunItem>(`/api/eval-runs/${created.id}`);
-        if (token !== evalPollToken.current) return;
+        if (token !== evalPollToken.current) {
+          setEvalRunning(false);
+          return;
+        }
         if (run.status === "succeeded" || run.status === "failed") {
           setEvalResult(run);
           setEvalRunning(false);

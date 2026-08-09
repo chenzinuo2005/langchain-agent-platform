@@ -64,7 +64,7 @@ def test_create_dataset_defaults(client):
         "search_method": "hybrid",
         "top_k": 5,
         "score_threshold": 0.3,
-        "rerank": {"enabled": False, "provider_id": None, "model_name": None},
+        "rerank": {"enabled": False, "model": "bge-reranker-v2-m3", "top_n": 30},
     }
     assert ds["tools"] == []
 
@@ -513,7 +513,8 @@ def test_segments_pagination_and_filter(client):
     assert body["total"] == total
     assert len(body["items"]) == 3
     assert set(body["items"][0]) == {
-        "id", "dataset_id", "document_id", "document_name", "chunk_index", "content", "tokens",
+        "id", "dataset_id", "document_id", "document_name", "chunk_index",
+        "content", "tokens", "enabled",
     }
     assert body["items"][0]["dataset_id"] == ds["id"]
     # document_id 过滤
@@ -533,6 +534,21 @@ def test_segments_pagination_and_filter(client):
     assert body3["total"] == d1["chunk_count"]
     assert len(body3["items"]) == min(5, max(0, d1["chunk_count"] - 5))
     assert client.get("/api/datasets/999/segments").status_code == 404
+
+
+def test_list_segments_returns_enabled(client):
+    """P1-6 PATCH 禁用切片后 GET /segments 须回显 enabled=false。"""
+    ds = _mk_hq_dataset(client)
+    a = upload_text_doc(client, ds["id"], DOC_A, name="a.txt")
+    seg = _first_segment(ds["id"], a["id"])
+    items = client.get(f"/api/datasets/{ds['id']}/segments").json()["items"]
+    assert all(i["enabled"] is True for i in items)
+    resp = client.patch(f"/api/datasets/{ds['id']}/segments/{seg.id}", json={"enabled": False})
+    assert resp.status_code == 200
+    items = client.get(f"/api/datasets/{ds['id']}/segments").json()["items"]
+    by_id = {i["id"]: i for i in items}
+    assert by_id[seg.id]["enabled"] is False
+    assert all(i["enabled"] is True for i in items if i["id"] != seg.id)
 
 
 # ---------------------------------------------------------------------------

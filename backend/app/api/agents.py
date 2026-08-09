@@ -340,6 +340,47 @@ def import_agent(body: dict, session: Session = Depends(get_session)):
         if body.get("type") != "agent":
             raise HTTPException(status_code=400, detail="导入类型必须是 agent")
 
+        # P1-3 反序列化类型校验（错误 400 中文，防注入非法配置）
+        reasoning_mode = body.get("reasoning_mode") or "tool_calling"
+        if reasoning_mode not in ("tool_calling", "react", "plan_execute"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"reasoning_mode 不合法（必须是 tool_calling/react/plan_execute，当前为 {reasoning_mode!r}）",
+            )
+        raw_temperature = body.get("temperature")
+        if raw_temperature is not None and (
+            isinstance(raw_temperature, bool)
+            or not isinstance(raw_temperature, (int, float))
+        ):
+            raise HTTPException(status_code=400, detail="temperature 必须是数字或 null")
+        raw_max_iterations = body.get("max_iterations")
+        if raw_max_iterations is None:
+            max_iterations = 10
+        elif (
+            isinstance(raw_max_iterations, bool)
+            or not isinstance(raw_max_iterations, int)
+            or not (1 <= raw_max_iterations <= 50)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"max_iterations 必须是 1~50 的整数（当前为 {raw_max_iterations!r}）",
+            )
+        else:
+            max_iterations = raw_max_iterations
+        raw_variables = body.get("variables")
+        if raw_variables is None:
+            variables: list = []
+        elif not isinstance(raw_variables, list):
+            raise HTTPException(status_code=400, detail="variables 必须是数组")
+        else:
+            for item in raw_variables:
+                if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="variables 的每个元素必须是对象且包含字符串 name",
+                    )
+            variables = raw_variables
+
         provider = _match_provider(session, body.get("provider"))
         raw_tools = body.get("tools") or []
         if not isinstance(raw_tools, list):
@@ -350,13 +391,13 @@ def import_agent(body: dict, session: Session = Depends(get_session)):
             name=body.get("name") or "导入Agent",
             description=body.get("description") or "",
             system_prompt=body.get("system_prompt") or "",
-            reasoning_mode=body.get("reasoning_mode") or "tool_calling",
+            reasoning_mode=reasoning_mode,
             provider_id=provider.id,
             tool_ids=json.dumps(tool_ids),
-            max_iterations=body.get("max_iterations") or 10,
-            temperature=body.get("temperature"),
+            max_iterations=max_iterations,
+            temperature=raw_temperature,
             reasoning_effort=body.get("reasoning_effort"),
-            variables_json=json.dumps(body.get("variables") or [], ensure_ascii=False),
+            variables_json=json.dumps(variables, ensure_ascii=False),
         )
         session.add(agent)
         session.commit()

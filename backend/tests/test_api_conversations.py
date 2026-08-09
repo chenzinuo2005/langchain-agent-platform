@@ -300,6 +300,26 @@ def test_conversation_archive(client, fake_chat_llm):
         assert session.get(Conversation, conv["id"]).active is False
 
 
+def test_chat_after_archive_400(client, fake_chat_llm):
+    """P1-4 归档后拒绝续聊：会话 active=False → 400 中文（锁内校验，与归档互斥）。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="归档拒绝续聊")
+    conv = client.post("/api/conversations", json={"agent_id": agent["id"]}).json()
+    resp = client.post(
+        f"/api/chat/{agent['id']}", json={"message": "聊一句", "conversation_id": conv["id"]}
+    )
+    assert resp.status_code == 200
+    assert client.delete(f"/api/conversations/{conv['id']}").json() == {"ok": True}
+    resp = client.post(
+        f"/api/chat/{agent['id']}", json={"message": "还想聊", "conversation_id": conv["id"]}
+    )
+    assert resp.status_code == 400
+    assert "会话已归档" in resp.json()["detail"]
+    # 归档后不落库新消息
+    msgs = client.get(f"/api/conversations/{conv['id']}/messages").json()
+    assert len(msgs) == 2
+
+
 def test_chat_error_writes_failed_trace(client):
     """图内异常 → error 事件 + Trace status=failed。"""
     p = make_provider(client)

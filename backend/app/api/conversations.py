@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select, func
 
+from ..core.locks import conv_lock_for
 from ..core.persistence import get_saver
 from ..db import get_session
 from ..models import Agent, Conversation, ConversationMessage
@@ -75,16 +76,19 @@ def list_conversation_messages(conversation_id: int, session: Session = Depends(
 
 @router.delete("/api/conversations/{conversation_id}")
 async def archive_conversation(conversation_id: int, session: Session = Depends(get_session)):
-    conv = session.get(Conversation, conversation_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="会话不存在")
-    conv.active = False
-    session.add(conv)
-    session.commit()
-    # 删除 checkpointer 的线程状态（失败仅记日志，不影响归档结果）
-    try:
-        saver = await get_saver()
-        await saver.adelete_thread(str(conversation_id))
-    except Exception as exc:
-        logger.warning("删除会话 %s 的 checkpoint 失败: %s", conversation_id, exc)
+    # 与进行中的聊天流互斥（chat.py 同锁）：归档期间不会有新的流式写，
+    # 已归档会话的续聊在锁内被 400 拒绝 → 不会出现「归档后继续写」
+    async with conv_lock_for(conversation_id):
+        conv = session.get(Conversation, conversation_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        conv.active = False
+        session.add(conv)
+        session.commit()
+        # 删除 checkpointer 的线程状态（失败仅记日志，不影响归档结果）
+        try:
+            saver = await get_saver()
+            await saver.adelete_thread(str(conversation_id))
+        except Exception as exc:
+            logger.warning("删除会话 %s 的 checkpoint 失败: %s", conversation_id, exc)
     return {"ok": True}

@@ -598,7 +598,10 @@ export default function TestChat() {
           <Input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onPressEnter={send}
+            onPressEnter={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              void send();
+            }}
             placeholder="输入问题，Enter 发送"
             maxLength={20000}
             disabled={sending || !currentId}

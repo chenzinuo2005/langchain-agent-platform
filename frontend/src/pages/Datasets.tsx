@@ -167,8 +167,8 @@ export default function Datasets() {
   const [segPage, setSegPage] = useState(1);
   const [segPageSize, setSegPageSize] = useState(10);
   const [segLoading, setSegLoading] = useState(false);
-  const [segEnabled, setSegEnabled] = useState<Record<number, boolean>>({});
   const parentChunkSeparatorsRef = useRef<string[]>(DEFAULT_PARENT_CHUNK.separators);
+  const pollRef = useRef(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -206,9 +206,17 @@ export default function Datasets() {
     if (isDetail) loadDocs();
   }, [isDetail, loadDocs]);
 
+  useEffect(() => {
+    return () => {
+      pollRef.current++;
+    };
+  }, [datasetId]);
+
   const pollTask = useCallback(async (taskId: number): Promise<TaskItem | null> => {
+    const token = pollRef.current;
     for (let i = 0; i < 60; i++) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (token !== pollRef.current) return null;
       try {
         const t = await api<TaskItem>(`/api/tasks/${taskId}`);
         if (t.status === "succeeded" || t.status === "failed") return t;
@@ -228,17 +236,6 @@ export default function Datasets() {
       );
       setSegments(res.items);
       setSegTotal(res.total);
-      setSegEnabled((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const s of res.items) {
-          if (!(s.id in next)) {
-            next[s.id] = true;
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
     } catch (e) {
       message.error((e as Error).message);
     } finally {
@@ -419,7 +416,9 @@ export default function Datasets() {
         file,
         file.name
       );
+      const pollToken = pollRef.current;
       const t = await pollTask(res.task_id);
+      if (pollToken !== pollRef.current) return;
       if (t === null) {
         message.warning("任务超时，文档仍在后台处理，可稍后刷新查看");
       } else if (t.status === "succeeded") {
@@ -456,7 +455,9 @@ export default function Datasets() {
           name: values.name || undefined,
         }),
       });
+      const pollToken = pollRef.current;
       const t = await pollTask(res.task_id);
+      if (pollToken !== pollRef.current) return;
       if (t === null) {
         message.warning("任务超时，文档仍在后台处理，可稍后刷新查看");
       } else if (t.status === "succeeded") {
@@ -500,14 +501,14 @@ export default function Datasets() {
 
   const toggleSegment = async (seg: DatasetSegmentItem, enabled: boolean) => {
     if (datasetId === null) return;
-    setSegEnabled((prev) => ({ ...prev, [seg.id]: enabled }));
+    setSegments((prev) => prev.map((s) => (s.id === seg.id ? { ...s, enabled } : s)));
     try {
       await api(`/api/datasets/${datasetId}/segments/${seg.id}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled }),
       });
     } catch (e) {
-      setSegEnabled((prev) => ({ ...prev, [seg.id]: !enabled }));
+      setSegments((prev) => prev.map((s) => (s.id === seg.id ? { ...s, enabled: !enabled } : s)));
       message.error((e as Error).message);
     }
   };
@@ -534,11 +535,11 @@ export default function Datasets() {
       chunk_overlap: ic.chunk_overlap ?? DEFAULT_INDEX_CONFIG.chunk_overlap,
     });
     setPreviewOpen(true);
-    void loadPreview();
+    void loadPreview(row);
   };
 
-  const loadPreview = async () => {
-    if (datasetId === null || previewDoc === null) return;
+  const loadPreview = async (doc: DatasetDocumentItem) => {
+    if (datasetId === null) return;
     let values: { chunk_size: number; chunk_overlap: number };
     try {
       values = (await previewForm.validateFields()) as { chunk_size: number; chunk_overlap: number };
@@ -548,7 +549,7 @@ export default function Datasets() {
     const ic = (dataset?.index_config ?? {}) as { separators?: string[] };
     setPreviewLoading(true);
     try {
-      const res = await api<PreviewOut>(`/api/datasets/${datasetId}/documents/${previewDoc.id}/preview`, {
+      const res = await api<PreviewOut>(`/api/datasets/${datasetId}/documents/${doc.id}/preview`, {
         method: "POST",
         body: JSON.stringify({
           index_config: {
@@ -703,7 +704,7 @@ export default function Datasets() {
       render: (_, row) => (
         <Switch
           size="small"
-          checked={segEnabled[row.id] ?? true}
+          checked={row.enabled ?? true}
           onChange={(checked) => toggleSegment(row, checked)}
         />
       ),
@@ -1023,7 +1024,13 @@ export default function Datasets() {
                 <InputNumber min={0} max={previewOverlapMax} step={5} style={{ width: 160 }} />
               </Form.Item>
               <Form.Item style={{ marginBottom: 12 }}>
-                <Button type="primary" loading={previewLoading} onClick={() => void loadPreview()}>
+                <Button
+                  type="primary"
+                  loading={previewLoading}
+                  onClick={() => {
+                    if (previewDoc) void loadPreview(previewDoc);
+                  }}
+                >
                   重新预览
                 </Button>
               </Form.Item>

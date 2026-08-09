@@ -76,6 +76,19 @@ def export_workflow(workflow_id: int, session: Session = Depends(get_session)):
     }
 
 
+def _import_int(value, default: int, label: str) -> int:
+    """导入数值字段：缺失（None）用默认值；非数字或强转失败 → 400 中文。
+
+    0 是合法值（if x is not None else default，不被 or 吞掉）。
+    """
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{label} 必须是整数")
+
+
 @router.post("/import")
 def import_workflow(body: dict, session: Session = Depends(get_session)):
     """导入 Workflow（P1-6）：按 name 匹配现有 Agent，不重建 Agent，单事务失败回滚。"""
@@ -131,8 +144,8 @@ def import_workflow(body: dict, session: Session = Depends(get_session)):
             description=body.get("description") or "",
             orchestrator_agent_id=orch.id,
             child_agent_ids=json.dumps(child_ids),
-            max_iterations=int(body.get("max_iterations") or 15),
-            max_sub_agent_calls=int(body.get("max_sub_agent_calls") or 20),
+            max_iterations=_import_int(body.get("max_iterations"), 15, "max_iterations"),
+            max_sub_agent_calls=_import_int(body.get("max_sub_agent_calls"), 20, "max_sub_agent_calls"),
         )
         session.add(wf)
         session.commit()

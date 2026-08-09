@@ -119,8 +119,8 @@ describe("Datasets 详情页", () => {
         return {
           total: 2,
           items: [
-            { id: 11, dataset_id: 1, document_id: 2, document_name: "a.txt", chunk_index: 0, content: "第一个切片内容", tokens: 12 },
-            { id: 12, dataset_id: 1, document_id: 2, document_name: "a.txt", chunk_index: 1, content: "第二个切片内容", tokens: 8 },
+            { id: 11, dataset_id: 1, document_id: 2, document_name: "a.txt", chunk_index: 0, content: "第一个切片内容", tokens: 12, enabled: true },
+            { id: 12, dataset_id: 1, document_id: 2, document_name: "a.txt", chunk_index: 1, content: "第二个切片内容", tokens: 8, enabled: false },
           ],
         };
       }
@@ -132,5 +132,37 @@ describe("Datasets 详情页", () => {
     expect(screen.getByText("第二个切片内容")).toBeInTheDocument();
     expect(screen.getAllByText("a.txt").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("共 2 条")).toBeInTheDocument();
+  });
+
+  it("打开切分预览请求正确的 document_id，不残留上一个文档", async () => {
+    const docs = [
+      { id: 21, dataset_id: 1, name: "a.txt", source_type: "upload", status: "ready", error: "", enabled: true, chunk_count: 1, size_bytes: 100, created_at: "2026-01-01T00:00:00" },
+      { id: 22, dataset_id: 1, name: "b.txt", source_type: "upload", status: "ready", error: "", enabled: true, chunk_count: 1, size_bytes: 100, created_at: "2026-01-01T00:00:00" },
+    ];
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === "/api/datasets") return [makeDataset()];
+      if (path === "/api/datasets/1/documents") return docs;
+      if (path.startsWith("/api/datasets/1/documents/") && path.endsWith("/preview")) {
+        return { chunks: [{ index: 0, content: "预览切片内容", tokens: 10 }], total: 1 };
+      }
+      return [];
+    });
+    render(<Datasets />);
+    const buttons = await screen.findAllByRole("button", { name: "切分预览" });
+    await userEvent.click(buttons[0]);
+    await userEvent.click(buttons[1]);
+    await waitFor(() => {
+      expect(vi.mocked(api)).toHaveBeenCalledWith(
+        "/api/datasets/1/documents/21/preview",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+    await waitFor(() => {
+      expect(vi.mocked(api)).toHaveBeenCalledWith(
+        "/api/datasets/1/documents/22/preview",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+    expect(await screen.findByText("预览切片内容")).toBeInTheDocument();
   });
 });

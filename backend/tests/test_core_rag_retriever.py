@@ -555,6 +555,27 @@ class TestHitCount:
             select(DocumentSegment).where(DocumentSegment.dataset_id == ds.id)
         ).all()[0])
 
+    def test_hit_count_commit_failure_does_not_break_retrieve(
+        self, session, fake_embedder, monkeypatch, caplog
+    ):
+        """P1-3 独立会话 hit_count 提交失败 → 仅告警，检索仍正常返回。"""
+        import logging
+
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        orig_session = retriever.Session
+
+        class _BoomCommitSession(orig_session):
+            """只影响 hit_count 的独立会话（retrieve 内新建），外部 fixture 会话不受影响。"""
+
+            def commit(self):
+                raise RuntimeError("sqlite 锁冲突（模拟）")
+
+        monkeypatch.setattr(retriever, "Session", _BoomCommitSession)
+        with caplog.at_level(logging.WARNING, logger="app.rag.retriever"):
+            result = retriever.retrieve(session, ds, QUERY, search_method="keyword")
+        assert [r["segment_id"] for r in result] == [seg_b.id, seg_a.id]
+        assert any("hit_count 累计失败" in r.message for r in caplog.records)
+
 
 def _make_parent_child(session, ds, doc, parent_content, child_contents, start=0, vec=None):
     """构造父块 + 子块（子块带向量与关键词），返回 (parent, children)。"""
@@ -648,7 +669,7 @@ class TestRerank:
         session.add(ds)
         session.commit()
 
-        def fake_rerank(query, items, top_n, keep):
+        def fake_rerank(query, items, top_n, keep, model=None):
             # 确定性假 rerank：按 segment_id 升序打分（与 BM25 降序相反 → 排序被改写）
             ranked = sorted(items, key=lambda x: x["segment_id"])
             return [
@@ -687,3 +708,61 @@ class TestRerank:
             result = retriever.retrieve(session, ds, QUERY)
         assert len(result) == 2   # 降级不阻塞，返回原排序
         assert any("rerank 不可用" in r.message for r in caplog.records)
+
+    def test_rerank_model_passed_through(self, session, fake_embedder, monkeypatch):
+        """P1-2 新结构 model 键须原样透传给 rerank。"""
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = (
+            '{"search_method": "keyword", "rerank": '
+            '{"enabled": true, "model": "bge-reranker-v2-m3", "top_n": 5}}'
+        )
+        session.add(ds)
+        session.commit()
+        seen = {}
+
+        def spy(query, items, top_n, keep, model=None):
+            seen["model"] = model
+            return items
+
+        monkeypatch.setattr(retriever, "rerank", spy)
+        retriever.retrieve(session, ds, QUERY)
+        assert seen["model"] == "bge-reranker-v2-m3"
+
+    def test_rerank_model_falls_back_to_model_name(self, session, fake_embedder, monkeypatch):
+        """P1-2 旧结构 model_name 键兜底（无 model 键时）。"""
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = (
+            '{"search_method": "keyword", "rerank": '
+            '{"enabled": true, "model_name": "legacy-reranker"}}'
+        )
+        session.add(ds)
+        session.commit()
+        seen = {}
+
+        def spy(query, items, top_n, keep, model=None):
+            seen["model"] = model
+            return items
+
+        monkeypatch.setattr(retriever, "rerank", spy)
+        retriever.retrieve(session, ds, QUERY)
+        assert seen["model"] == "legacy-reranker"
+
+    def test_rerank_model_empty_uses_default(self, session, fake_embedder, monkeypatch):
+        """P1-2 配置 model 为空（新库未配置/旧结构空值）→ 兜底默认模型名。"""
+        from app.core.rag.reranker import DEFAULT_RERANKER_MODEL
+
+        ds, seg_a, seg_b, _ = _seed_basic(session)
+        ds.retrieve_config = (
+            '{"search_method": "keyword", "rerank": {"enabled": true}}'
+        )
+        session.add(ds)
+        session.commit()
+        seen = {}
+
+        def spy(query, items, top_n, keep, model=None):
+            seen["model"] = model
+            return items
+
+        monkeypatch.setattr(retriever, "rerank", spy)
+        retriever.retrieve(session, ds, QUERY)
+        assert seen["model"] == DEFAULT_RERANKER_MODEL

@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 import time
@@ -11,6 +10,7 @@ from sqlmodel import Session
 from ..core.agents.factory import agent_config, build_agent, plan_display
 from ..core.exc import exc_message
 from ..core.llm_factory import build_llm, resolve_reasoning
+from ..core.locks import conv_lock_for
 from ..core.persistence import get_saver
 from ..core.tools.loader import load_tools_context
 from ..core.usage import build_usage_handler, cost_for
@@ -20,20 +20,6 @@ from ..schemas import ChatRequest
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
-
-# 进程内按会话 id 串行化同一会话的流式请求（防止 checkpointer 状态被并发覆盖）。
-# asyncio.Lock 绑定创建时的事件循环，故按 (lock, loop) 存放，循环变化时重建。
-_conv_locks: dict[int, tuple[asyncio.Lock, object]] = {}
-
-
-def _lock_for(cid: int) -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    entry = _conv_locks.get(cid)
-    if entry is None or entry[1] is not loop:
-        lock = asyncio.Lock()
-        _conv_locks[cid] = (lock, loop)
-        return lock
-    return entry[0]
 
 
 def _sse(event: str, data: dict) -> str:
@@ -342,14 +328,27 @@ async def chat(agent_id: int, body: ChatRequest, session: Session = Depends(get_
     # 会与 checkpoint 恢复的消息叠加，导致旧消息逐轮翻倍；故此处置空，交由图状态恢复
     history = [] if body.conversation_id is not None else body.history
 
+    # 同一会话串行：整个流式过程持锁，防止 checkpointer 状态被并发覆盖；
+    # 归档（conversations.py）与续聊共用同一把锁 → 锁内校验 active 不会过期
+    lock = conv_lock_for(cid)
+    await lock.acquire()
+    try:
+        archived = session.get(Conversation, cid)
+        if archived is not None and not archived.active:
+            raise HTTPException(status_code=400, detail="会话已归档，请新建会话")
+    except Exception:
+        lock.release()
+        raise
+
     async def event_generator():
-        # 同一会话串行：整个流式过程持锁，防止 checkpointer 状态被并发覆盖
-        async with _lock_for(cid):
+        try:
             async for event, data in _run_chat_stream(
                 agent, body, persist=True, conversation_id=cid,
                 variables=variables, session=session, history=history,
             ):
                 yield _sse(event, data)
+        finally:
+            lock.release()
 
     return StreamingResponse(
         event_generator(),

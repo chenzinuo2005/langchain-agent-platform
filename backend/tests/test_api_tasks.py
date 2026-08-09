@@ -15,7 +15,7 @@ from conftest import create_text_doc, make_dataset, make_provider, upload_text_d
 from app.core.tasks import TaskWorker
 from app.db import engine
 from app.main import app
-from app.models import Dataset, DatasetDocument, Provider, Task
+from app.models import Agent, Dataset, DatasetDocument, EvalRun, Provider, Task
 
 # 测试专用：挂载本轮未接入 main.py 的 tasks 路由
 from app.api.tasks import router as tasks_router
@@ -34,6 +34,7 @@ def clean_tasks():
     """task 表不在 conftest 的 clean_db 清单内，本模块自清理（防跨用例残留）。"""
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM task"))
+        conn.execute(text("DELETE FROM evalrun"))
     yield
 
 
@@ -279,6 +280,112 @@ def test_worker_marks_bad_payload_failed():
         assert t.status == "failed"
         assert t.error
         assert t.finished_at is not None
+
+
+def test_worker_illegal_json_payload_marks_failed_not_stuck_running():
+    """P1-1 非法 JSON payload → worker 置 failed 终态（绝不卡死 running）。"""
+    with Session(engine) as session:
+        task = Task(type="index_doc", status="pending",
+                    payload_json='{"dataset_id": 1, "doc_id": 2, broken')
+        session.add(task)
+        session.commit()
+        session.refresh(task)
+        tid = task.id
+
+    async def run():
+        worker = TaskWorker()
+        worker._queue = asyncio.Queue()
+        await worker._run_task(tid)
+
+    asyncio.run(run())
+    with Session(engine) as session:
+        t = session.get(Task, tid)
+        assert t.status == "failed"
+        assert "payload 解析失败" in t.error
+        assert t.started_at is not None      # 已置过 running（先 running 后解析）
+        assert t.finished_at is not None     # 有终态时间戳，未卡死
+
+
+def test_concurrent_index_tasks_same_dataset_serialized(monkeypatch):
+    """P1-4 同数据集并发两个 index_doc 任务：数据集锁串行化，两个都 succeeded。"""
+    from app.api import datasets as datasets_api
+
+    with Session(engine) as session:
+        provider = Provider(name="p", base_url="http://b", api_key="k", model_name="m")
+        session.add(provider)
+        session.commit()
+        session.refresh(provider)
+        ds = Dataset(name="ds", indexing_technique="economy", provider_id=provider.id)
+        session.add(ds)
+        session.commit()
+        session.refresh(ds)
+        doc_ids = []
+        tids = []
+        for i in range(2):
+            doc = DatasetDocument(dataset_id=ds.id, name=f"d{i}.txt",
+                                  content="人工智能 深度学习 测试内容", status="pending")
+            session.add(doc)
+            session.commit()
+            session.refresh(doc)
+            task = Task(type="index_doc", status="pending",
+                        payload_json=json.dumps({"dataset_id": ds.id, "doc_id": doc.id}))
+            session.add(task)
+            session.commit()
+            session.refresh(task)
+            doc_ids.append(doc.id)   # 会话内快照 id，避免 detached 实例懒加载报错
+            tids.append(task.id)
+        ds_id = ds.id
+
+    real = datasets_api._run_index
+    state = {"active": 0, "max_active": 0, "calls": 0}
+
+    def probe(dataset_id, doc_id):
+        state["active"] += 1
+        state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(0.05)   # 拉大重叠窗口：锁失效时必然出现并行
+        try:
+            real(dataset_id, doc_id)
+        finally:
+            state["active"] -= 1
+        state["calls"] += 1
+
+    monkeypatch.setattr(datasets_api, "_run_index", probe)
+
+    async def run():
+        worker = TaskWorker()
+        worker._queue = asyncio.Queue()
+        await asyncio.gather(worker._run_task(tids[0]), worker._run_task(tids[1]))
+
+    asyncio.run(run())
+    with Session(engine) as session:
+        for tid in tids:
+            assert session.get(Task, tid).status == "succeeded"
+        for did in doc_ids:
+            assert session.get(DatasetDocument, did).status == "ready"
+        assert session.get(Dataset, ds_id).status == "ready"
+    assert state["calls"] == 2
+    assert state["max_active"] == 1   # 锁生效：任意时刻最多一个索引在跑
+
+
+def test_cleanup_leftover_marks_stale_eval_runs_failed():
+    """P1-7 协作契约：_cleanup_leftover 清理 Task 后，遗留 pending/running EvalRun 置 failed。"""
+    with Session(engine) as session:
+        agent = Agent(name="评测agent", provider_id=1)
+        session.add(agent)
+        session.commit()
+        session.refresh(agent)
+        pending = EvalRun(agent_id=agent.id, status="pending", dataset_json="[]")
+        running = EvalRun(agent_id=agent.id, status="running", dataset_json="[]")
+        done = EvalRun(agent_id=agent.id, status="succeeded", dataset_json="[]")
+        session.add_all([pending, running, done])
+        session.commit()
+        ids = [pending.id, running.id, done.id]
+
+    TaskWorker()._cleanup_leftover()
+    with Session(engine) as session:
+        assert session.get(EvalRun, ids[0]).status == "failed"
+        assert session.get(EvalRun, ids[1]).status == "failed"
+        assert session.get(EvalRun, ids[2]).status == "succeeded"   # 非遗留不受影响
 
 
 def test_cleanup_leftover_tasks_on_start():

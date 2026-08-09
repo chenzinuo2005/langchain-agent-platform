@@ -31,17 +31,19 @@ def get_reranker(model: str):
         raise ValueError(f"reranker 模型加载失败: {model} - {exc}") from exc
 
 
-def rerank(query: str, items: list[dict], top_n: int = 30, keep: int = 5) -> list[dict]:
+def rerank(query: str, items: list[dict], top_n: int = 30, keep: int = 5,
+           model: str | None = None) -> list[dict]:
     """对前 top_n 条 (query, content) 打分，score 替换为 rerank 分，降序取 keep 条。
 
     保留原 item 其余字段，source 追加 "+rerank"；空 items 返回 []；
+    model 缺省/空串用 DEFAULT_RERANKER_MODEL；
     get_reranker 抛异常由上层调用方负责降级（本函数不 catch）。
     """
     if not items:
         return []
     top = items[:top_n]
     pairs = [(query, str(item.get("content") or "")) for item in top]
-    scores = get_reranker(DEFAULT_RERANKER_MODEL).compute_score(pairs, normalize=True)
+    scores = get_reranker(model or DEFAULT_RERANKER_MODEL).compute_score(pairs, normalize=True)
     # FlagReranker 单条返回 float，多条返回 list
     scores = [scores] if isinstance(scores, float) else list(scores)
     if len(scores) != len(top):

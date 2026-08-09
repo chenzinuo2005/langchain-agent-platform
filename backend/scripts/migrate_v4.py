@@ -125,6 +125,7 @@ INDEXES = [
     ("idx_conversationmessage_conversation_id", "conversationmessage(conversation_id)"),
     ("idx_trace_target", "trace(target_type, target_id)"),
     ("idx_trace_created_at", "trace(created_at)"),
+    ("idx_llmcalllog_trace_id", "llmcalllog(trace_id)"),
     ("idx_task_status", "task(status)"),
     ("idx_promptversion_agent_id", "promptversion(agent_id)"),
     ("idx_evalrun_agent_id", "evalrun(agent_id)"),
