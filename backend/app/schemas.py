@@ -85,6 +85,7 @@ class AgentCreate(BaseModel):
     max_iterations: int = 10
     temperature: float | None = None
     reasoning_effort: str | None = None
+    variables: list[dict] = []   # P1-5 对话变量定义（落库序列化到 variables_json）
 
 
 class AgentUpdate(BaseModel):
@@ -97,6 +98,7 @@ class AgentUpdate(BaseModel):
     max_iterations: int | None = None
     temperature: float | None = None
     reasoning_effort: str | None = None
+    variables: list[dict] | None = None   # P1-5 对话变量定义
 
 
 class AgentOut(BaseModel):
@@ -112,6 +114,7 @@ class AgentOut(BaseModel):
     max_iterations: int
     temperature: float | None
     reasoning_effort: str | None = None
+    variables: list[dict] = []   # P1-5 对话变量定义
 
 
 class ChatMessage(BaseModel):
@@ -122,6 +125,8 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., max_length=20000)   # 防超长输入爆 token
     history: list[ChatMessage] = []   # 多轮对话历史（前端携带）
+    conversation_id: int | None = None   # P0-1 会话续接；缺省自动创建会话
+    variables: dict = {}   # P1-5 用户填写的变量值
 
 
 class WorkflowCreate(BaseModel):
@@ -254,6 +259,13 @@ class RetrieveRequest(BaseModel):
     search_method: str | None = None   # keyword | vector | hybrid（校验在 retriever，统一 400 中文报错）
 
 
+class RetrieveConfigUsed(BaseModel):
+    search_method: str = "hybrid"
+    top_k: int = 5
+    score_threshold: float | None = None
+    fusion: str | None = None   # P0-4 融合方式：rrf | minmax
+
+
 class SegmentHit(BaseModel):
     segment_id: int
     document_id: int
@@ -266,9 +278,18 @@ class SegmentHit(BaseModel):
 
 class RetrieveOut(BaseModel):
     query: str
-    config_used: dict
+    config_used: RetrieveConfigUsed
     total: int
     hits: list[SegmentHit]
+
+    def model_dump(self, *args, **kwargs):
+        # 兼容旧响应：None 字段（如 fusion/score_threshold 未配置时）不输出，保持旧前端类型不变
+        kwargs.setdefault("exclude_none", True)
+        return super().model_dump(*args, **kwargs)
+
+
+class SegmentUpdate(BaseModel):
+    enabled: bool | None = None   # P1-1 切片启停
 
 
 class SegmentListItem(BaseModel):

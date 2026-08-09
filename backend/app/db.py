@@ -91,6 +91,48 @@ def init_db() -> None:
                     "ON keywordindex(document_id)"
                 )
             )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_conversation_agent_id "
+                    "ON conversation(agent_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_conversationmessage_conversation_id "
+                    "ON conversationmessage(conversation_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_trace_target "
+                    "ON trace(target_type, target_id)"
+                )
+            )
+            conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_trace_created_at ON trace(created_at)")
+            )
+            conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_task_status ON task(status)")
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_promptversion_agent_id "
+                    "ON promptversion(agent_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_evalrun_agent_id "
+                    "ON evalrun(agent_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_documentsegment_parent_id "
+                    "ON documentsegment(parent_id)"
+                )
+            )
 
 
 def get_session():

@@ -41,6 +41,9 @@ class Agent(SQLModel, table=True):
     max_iterations: int = 10
     temperature: float | None = None
     reasoning_effort: str | None = None   # 覆盖 Provider 档位；None=跟随 Provider
+    published: bool = False            # P0-3 发布状态
+    share_token: str | None = None     # P0-3 分享 token（uuid4 hex）
+    variables_json: str = "[]"         # P1-5 对话变量定义
     created_at: datetime = Field(default_factory=now)
 
 
@@ -98,6 +101,88 @@ class DocumentSegment(SQLModel, table=True):
     token_count: int = 0                       # 估算
     embedding: bytes | None = None             # float32 数组 struct.pack；economy 库恒 NULL
     hit_count: int = 0                         # 检索命中累计（预留）
+    parent_id: int | None = Field(
+        default=None, foreign_key="documentsegment.id", ondelete="CASCADE"
+    )                                          # P1-2 父子块：0=父块 1=子块，自引用 FK
+    level: int = 0                             # 0=父块，1=子块
+    enabled: bool = True                       # P1-1 切片启停
+    created_at: datetime = Field(default_factory=now)
+
+
+class Conversation(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    agent_id: int = Field(foreign_key="agent.id", ondelete="CASCADE")
+    title: str = ""
+    variables_json: str = "{}"                 # P1-5 会话级变量
+    active: bool = True                        # 归档 = False
+    created_at: datetime = Field(default_factory=now)
+    updated_at: datetime = Field(default_factory=now)
+
+
+class ConversationMessage(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    conversation_id: int = Field(foreign_key="conversation.id", ondelete="CASCADE")
+    role: str                                  # user | assistant
+    content: str
+    created_at: datetime = Field(default_factory=now)
+
+
+class Trace(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    request_id: str                            # uuid4，SSE 请求级
+    target_type: str                           # agent | workflow
+    target_id: int
+    mode: str                                  # tool_calling | react | plan_execute
+    status: str                                # success | failed
+    error: str = ""
+    total_latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost: float = 0.0                          # 美元
+    created_at: datetime = Field(default_factory=now)
+
+
+class LLMCallLog(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    trace_id: int = Field(foreign_key="trace.id", ondelete="CASCADE")
+    agent_id: int | None = None
+    model: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: int = 0
+    error: str = ""
+    created_at: datetime = Field(default_factory=now)
+
+
+class Task(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    type: str                                  # index_doc | index_dataset | eval_run
+    status: str = "pending"                    # pending | running | succeeded | failed
+    payload_json: str = "{}"                   # 如 {"dataset_id": 1, "doc_id": 2}
+    result_json: str = ""                      # 完成结果摘要
+    error: str = ""
+    created_at: datetime = Field(default_factory=now)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class PromptVersion(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    agent_id: int = Field(foreign_key="agent.id", ondelete="CASCADE")
+    version: int
+    content: str
+    variables_json: str = "[]"
+    note: str = ""
+    created_at: datetime = Field(default_factory=now)
+
+
+class EvalRun(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    agent_id: int = Field(foreign_key="agent.id", ondelete="CASCADE")
+    judge_provider_id: int | None = None
+    status: str = "pending"                    # pending | running | succeeded | failed
+    dataset_json: str = "[]"                   # [{question, reference?}]
+    scores_json: str = "[]"                    # [{question, score, latency_ms, reply, error?}]
     created_at: datetime = Field(default_factory=now)
 
 
