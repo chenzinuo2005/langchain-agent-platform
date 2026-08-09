@@ -12,8 +12,15 @@ import {
   Space,
   Spin,
   Tag,
+  Upload,
 } from "antd";
-import { PlusOutlined, PlayCircleOutlined, StopOutlined } from "@ant-design/icons";
+import {
+  DownloadOutlined,
+  PlusOutlined,
+  PlayCircleOutlined,
+  StopOutlined,
+  UploadOutlined,
+} from "@ant-design/icons";
 import { api } from "../api";
 import { readSseStream } from "../sse";
 import type { AgentItem, KbRetrievalEvent, WorkflowItem } from "../types";
@@ -71,6 +78,7 @@ export default function Workflows() {
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<WorkflowItem | null>(null);
+  const [importing, setImporting] = useState(false);
   const [form] = Form.useForm();
 
   const [runOpen, setRunOpen] = useState(false);
@@ -161,6 +169,50 @@ export default function Workflows() {
       load();
     } catch (e) {
       message.error((e as Error).message);
+    }
+  };
+
+  const exportWorkflow = async (row: WorkflowItem) => {
+    try {
+      const resp = await fetch(`/api/workflows/${row.id}/export`);
+      if (!resp.ok) {
+        let detail = resp.statusText;
+        try {
+          const body = await resp.json();
+          detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body);
+        } catch {
+          /* 非 JSON 错误体，保留默认状态文本 */
+        }
+        throw new Error(detail);
+      }
+      const data = await resp.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${row.name}.workflow.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success("已导出");
+    } catch (e) {
+      message.error((e as Error).message);
+    }
+  };
+
+  const importWorkflow = async (file: File) => {
+    try {
+      setImporting(true);
+      const json = JSON.parse(await file.text());
+      const res = await api<{ id: number; name: string }>("/api/workflows/import", {
+        method: "POST",
+        body: JSON.stringify(json),
+      });
+      message.success(`导入成功：${res.name}`);
+      load();
+    } catch (e) {
+      message.error((e as Error).message);
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -487,12 +539,24 @@ export default function Workflows() {
         <StatCard label="可用 Agent" value={agents.length} hint="可作为编排器或子 Agent" />
       </div>
 
-      <div style={{ marginBottom: 20 }}>
+      <div style={{ marginBottom: 20, display: "flex", gap: 12, alignItems: "center" }}>
         <Magnet magnetStrength={5} padding={80}>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate} loading={loading}>
             新建 Workflow
           </Button>
         </Magnet>
+        <Upload
+          accept=".json,application/json"
+          showUploadList={false}
+          beforeUpload={(file) => {
+            void importWorkflow(file);
+            return false;
+          }}
+        >
+          <Button icon={<UploadOutlined />} loading={importing}>
+            导入
+          </Button>
+        </Upload>
       </div>
 
       {items.length === 0 && !loading ? (
@@ -534,6 +598,9 @@ export default function Workflows() {
                     运行
                   </Button>
                 </Magnet>
+                <Button size="small" icon={<DownloadOutlined />} onClick={() => exportWorkflow(w)}>
+                  导出
+                </Button>
                 <Button size="small" onClick={() => openEdit(w)}>编辑</Button>
                 <Popconfirm title="确认删除？" onConfirm={() => remove(w.id)}>
                   <Button size="small" danger>删除</Button>

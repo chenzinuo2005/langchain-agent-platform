@@ -12,6 +12,7 @@ const Datasets = lazy(() => import("./pages/Datasets"));
 const Agents = lazy(() => import("./pages/Agents"));
 const TestChat = lazy(() => import("./pages/TestChat"));
 const Workflows = lazy(() => import("./pages/Workflows"));
+const Observability = lazy(() => import("./pages/Observability"));
 const Share = lazy(() => import("./pages/Share"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 // TODO(下一轮): 创建 pages/Observability.tsx 后取消以下注释
@@ -24,9 +25,8 @@ const NAV_ITEMS = [
   { path: "/datasets", label: "知识库" },
   { path: "/agents", label: "Agent 构建" },
   { path: "/workflows", label: "多 Agent 编排" },
+  { path: "/observability", label: "观测" },
   { path: "/chat", label: "测试对话" },
-  // TODO(下一轮): Observability 页面就绪后取消注释
-  // { path: "/observability", label: "观测" },
 ];
 
 export default function App() {
@@ -101,9 +101,8 @@ export default function App() {
                   <Route path="/workflows" element={<Workflows />} />
                   <Route path="/chat" element={<TestChat />} />
                   <Route path="/chat/:agentId" element={<TestChat />} />
+                  <Route path="/observability" element={<Observability />} />
                   <Route path="/share/:token" element={<Share />} />
-                  {/* TODO(下一轮): 创建 pages/Observability.tsx 后取消以下注释 */}
-                  {/* <Route path="/observability" element={<Observability />} /> */}
                   <Route path="*" element={<NotFound />} />
                 </Routes>
               </Suspense>

@@ -192,3 +192,98 @@ export interface PreviewOut {
   chunks: PreviewChunk[];
   total: number;
 }
+
+export interface TraceItem {
+  id: number;
+  request_id: string;
+  target_type: string;
+  target_id: number;
+  mode: string;
+  status: string;
+  error: string;
+  total_latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost: number;
+  created_at: string;
+}
+
+export interface TraceListOut {
+  total: number;
+  items: TraceItem[];
+}
+
+export interface LLMCallLogItem {
+  id: number;
+  trace_id: number;
+  agent_id: number | null;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  latency_ms: number;
+  error: string;
+  created_at: string;
+}
+
+export interface TraceDetail extends TraceItem {
+  llm_call_logs: LLMCallLogItem[];
+}
+
+export interface ObservabilitySummaryItem {
+  agent_id: number | null;
+  runs: number;
+  success: number;
+  failed: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost: number;
+}
+
+export interface ObservabilitySummaryOut {
+  days: number;
+  items: ObservabilitySummaryItem[];
+  totals: ObservabilitySummaryItem;
+}
+
+export interface EvalSummary {
+  avg_score: number;
+  total: number;
+  finished: number;
+}
+
+export interface EvalItemResult {
+  question: string;
+  reply: string;
+  score: number;
+  reason: string;
+  latency_ms: number;
+  error: string;
+}
+
+export interface EvalRunItem {
+  id: number;
+  agent_id: number;
+  judge_provider_id: number | null;
+  prompt_version: number | null;
+  status: string;
+  error: string;
+  summary?: EvalSummary;
+  items?: EvalItemResult[];
+  created_at: string;
+}
+
+export interface EvalCreateBody {
+  agent_id: number;
+  judge_provider_id?: number | null;
+  items: { question: string; reference?: string }[];
+}
+
+export interface PromptVersionItem {
+  id: number;
+  agent_id: number;
+  version: number;
+  content: string;
+  variables: AgentVariables[];
+  note: string;
+  created_at: string;
+}
