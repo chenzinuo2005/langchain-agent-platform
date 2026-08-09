@@ -3,7 +3,11 @@ import { useParams } from "react-router-dom";
 import {
   Alert,
   Button,
+  Form,
   Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
   Select,
   Space,
   Spin,
@@ -11,7 +15,15 @@ import {
 import { SendOutlined } from "@ant-design/icons";
 import { api } from "../api";
 import { readSseStream } from "../sse";
-import type { AgentItem, KbRetrievalEvent, ToolItem } from "../types";
+import type {
+  AgentItem,
+  AgentVariableOption,
+  AgentVariables,
+  ConversationItem,
+  ConversationMessage,
+  KbRetrievalEvent,
+  ToolItem,
+} from "../types";
 import FadeContent from "../reactbits/Animations/FadeContent/FadeContent";
 import Magnet from "../reactbits/Animations/Magnet/Magnet";
 import GradientText from "../reactbits/TextAnimations/GradientText/GradientText";
@@ -50,17 +62,39 @@ export function buildKbLogText(payload: KbRetrievalEvent): string {
   return `知识库「${payload.dataset_name}」命中 ${payload.hits} 条片段，总分 ${totalScore}`;
 }
 
+/** 归一化变量选项：字符串选项转为 {label, value}。 */
+export function normalizeVarOptions(v: AgentVariables): AgentVariableOption[] {
+  return (v.options ?? []).map((o) =>
+    typeof o === "string" ? { label: o, value: o } : { label: o.label, value: o.value }
+  );
+}
+
+/** 校验变量表单：返回未填写的必填项 label 列表。 */
+export function validateVariableValues(
+  vars: AgentVariables[],
+  values: Record<string, unknown>
+): string[] {
+  return vars
+    .filter(
+      (v) =>
+        v.required &&
+        (values[v.name] === undefined || values[v.name] === null || values[v.name] === "")
+    )
+    .map((v) => v.label);
+}
+
 async function streamChat(
   agentId: number,
   message: string,
   history: { role: string; content: string }[],
   handlers: SseHandlers,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extra?: Record<string, unknown>
 ) {
   const resp = await fetch(`/api/chat/${agentId}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, history }),
+    body: JSON.stringify({ message, history, ...extra }),
     signal,
   });
   await readSseStream(resp, (event, data) => {
@@ -98,6 +132,19 @@ function KbRetrievalCard({ log }: { log: ChatLog }) {
   );
 }
 
+function renderVariableInput(v: AgentVariables) {
+  switch (v.type) {
+    case "number":
+      return <InputNumber style={{ width: "100%" }} />;
+    case "textarea":
+      return <Input.TextArea rows={3} />;
+    case "select":
+      return <Select style={{ width: "100%" }} options={normalizeVarOptions(v)} />;
+    default:
+      return <Input />;
+  }
+}
+
 export default function TestChat() {
   const { agentId } = useParams();
   const [agents, setAgents] = useState<AgentItem[]>([]);
@@ -106,9 +153,19 @@ export default function TestChat() {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [conversations, setConversations] = useState<ConversationItem[]>([]);
+  const [currentConversationId, setCurrentConversationId] = useState<number | null>(null);
+  const [agentVars, setAgentVars] = useState<AgentVariables[]>([]);
+  const [variables, setVariables] = useState<Record<string, unknown>>({});
+  const [varsModalOpen, setVarsModalOpen] = useState(false);
+  const [pendingText, setPendingText] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<ChatMsg[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const conversationIdRef = useRef<number | null>(null);
+  const varsCollectedRef = useRef(false);
+  const restoreTokenRef = useRef(0);
+  const [varsForm] = Form.useForm();
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -135,117 +192,243 @@ export default function TestChat() {
   }, [agentId]);
 
   useEffect(() => {
+    restoreTokenRef.current++;
+    setConversations([]);
+    conversationIdRef.current = null;
+    setCurrentConversationId(null);
+    setVariables({});
+    varsCollectedRef.current = false;
+    if (!currentId) {
+      setAgentVars([]);
+      setMessages([]);
+      return;
+    }
+    let cancelled = false;
+    api<ConversationItem[]>(`/api/agents/${currentId}/conversations`)
+      .then((list) => {
+        if (cancelled) return;
+        setConversations(list);
+      })
+      .catch(() => undefined);
+    api<AgentItem>(`/api/agents/${currentId}`)
+      .then((a) => {
+        if (cancelled) return;
+        setAgentVars(a.variables ?? []);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [currentId]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  const send = useCallback(async () => {
-    const text = input.trim();
-    if (!text || sending || !currentId) return;
-    setInput("");
-    setMessages((prev) => [
-      ...prev,
-      { role: "user", content: text, logs: [] },
-      { role: "assistant", content: "", logs: [], error: false },
-    ]);
-    setSending(true);
+  const handleConversationChange = (v: string | number) => {
+    restoreTokenRef.current++;
+    setMessages([]);
+    setVariables({});
+    varsCollectedRef.current = false;
+    if (v === "__new__") {
+      conversationIdRef.current = null;
+      setCurrentConversationId(null);
+      return;
+    }
+    const id = Number(v);
+    conversationIdRef.current = id;
+    setCurrentConversationId(id);
+    const token = restoreTokenRef.current;
+    api<ConversationMessage[]>(`/api/conversations/${id}/messages`)
+      .then((list) => {
+        if (token !== restoreTokenRef.current) return;
+        setMessages(
+          list
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m) => ({
+              role: m.role as "user" | "assistant",
+              content: m.content,
+              logs: [],
+            }))
+        );
+      })
+      .catch(() => undefined);
+  };
 
-    const appendToLast = (mutate: (m: ChatMsg) => ChatMsg) =>
-      setMessages((prev) => {
-        if (prev.length === 0) return prev;
-        const last = prev[prev.length - 1];
-        return [...prev.slice(0, -1), mutate(last)];
-      });
-
-    const history = messagesRef.current
-      .filter((m) => !m.error && m.content.trim())
-      .slice(-20)   // 只携带最近 20 轮，控制上下文长度
-      .map((m) => ({ role: m.role, content: m.content }));
-
+  const handleDeleteConversation = useCallback(async () => {
+    const id = currentConversationId;
+    if (!id) return;
     try {
-      const controller = new AbortController();
-      abortRef.current = controller;
-      await streamChat(currentId, text, history, {
-        token: (d) =>
-          appendToLast((m) => ({ ...m, content: m.content + d.content, error: false })),
-        reasoning: (d) =>
-          appendToLast((m) => {
-            const last = m.logs[m.logs.length - 1];
-            const text = last?.type === "reasoning" ? last.text + d.content : d.content;
-            return {
+      await api(`/api/conversations/${id}`, { method: "DELETE" });
+    } catch {
+      /* 删除失败也继续本地清理 */
+    }
+    restoreTokenRef.current++;
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    conversationIdRef.current = null;
+    setCurrentConversationId(null);
+    setMessages([]);
+    setVariables({});
+    varsCollectedRef.current = false;
+  }, [currentConversationId]);
+
+  const doSend = useCallback(
+    async (text: string, variablesForSend: Record<string, unknown>) => {
+      if (sending || !currentId) return;
+      setInput("");
+      setMessages((prev) => [
+        ...prev,
+        { role: "user", content: text, logs: [] },
+        { role: "assistant", content: "", logs: [], error: false },
+      ]);
+      setSending(true);
+
+      const appendToLast = (mutate: (m: ChatMsg) => ChatMsg) =>
+        setMessages((prev) => {
+          if (prev.length === 0) return prev;
+          const last = prev[prev.length - 1];
+          return [...prev.slice(0, -1), mutate(last)];
+        });
+
+      const history = messagesRef.current
+        .filter((m) => !m.error && m.content.trim())
+        .slice(-20)   // 只携带最近 20 轮，控制上下文长度
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      let convId = conversationIdRef.current;
+      if (!convId) {
+        try {
+          const conv = await api<ConversationItem>("/api/conversations", {
+            method: "POST",
+            body: JSON.stringify({ agent_id: currentId }),
+          });
+          convId = conv.id;
+          conversationIdRef.current = convId;
+          setCurrentConversationId(convId);
+          setConversations((prev) => [...prev, conv]);
+        } catch {
+          convId = null;
+        }
+      }
+
+      const extra: Record<string, unknown> = {};
+      if (convId) extra.conversation_id = convId;
+      if (variablesForSend && Object.keys(variablesForSend).length > 0) {
+        extra.variables = variablesForSend;
+      }
+
+      try {
+        const controller = new AbortController();
+        abortRef.current = controller;
+        await streamChat(currentId, text, history, {
+          token: (d) =>
+            appendToLast((m) => ({ ...m, content: m.content + d.content, error: false })),
+          reasoning: (d) =>
+            appendToLast((m) => {
+              const last = m.logs[m.logs.length - 1];
+              const text = last?.type === "reasoning" ? last.text + d.content : d.content;
+              return {
+                ...m,
+                logs: [
+                  ...m.logs.slice(0, last?.type === "reasoning" ? -1 : m.logs.length),
+                  { type: "reasoning", text: text.slice(-3000) },
+                ],
+              };
+            }),
+          tool_call: (d) =>
+            appendToLast((m) => ({
               ...m,
               logs: [
-                ...m.logs.slice(0, last?.type === "reasoning" ? -1 : m.logs.length),
-                { type: "reasoning", text: text.slice(-3000) },
+                ...m.logs,
+                { type: "tool_call", text: `调用 ${d.name}(${JSON.stringify(d.args)})` },
               ],
-            };
-          }),
-        tool_call: (d) =>
-          appendToLast((m) => ({
-            ...m,
-            logs: [
-              ...m.logs,
-              { type: "tool_call", text: `调用 ${d.name}(${JSON.stringify(d.args)})` },
-            ],
-          })),
-        tool_result: (d) =>
-          appendToLast((m) => {
-            const out = typeof d.output === "string" ? d.output : JSON.stringify(d.output);
-            return {
-              ...m,
-              logs: [...m.logs, { type: "tool_result", text: `结果: ${out.slice(0, 200)}` }],
-            };
-          }),
-        kb_retrieval: (d) =>
-          appendToLast((m) => ({
-            ...m,
-            logs: [
-              ...m.logs,
-              {
-                type: "kb_retrieval",
-                text: buildKbLogText(d),
-                payload: d,
-              },
-            ],
-          })),
-        plan: (d) =>
-          appendToLast((m) => {
-            const revised = m.logs.some((l) => l.type === "plan");
-            return {
+            })),
+          tool_result: (d) =>
+            appendToLast((m) => {
+              const out = typeof d.output === "string" ? d.output : JSON.stringify(d.output);
+              return {
+                ...m,
+                logs: [...m.logs, { type: "tool_result", text: `结果: ${out.slice(0, 200)}` }],
+              };
+            }),
+          kb_retrieval: (d) =>
+            appendToLast((m) => ({
               ...m,
               logs: [
                 ...m.logs,
                 {
-                  type: "plan",
-                  text: `${revised ? "计划修订 → " : "计划: "}${d.steps
-                    .map((s, i) => `${i + 1}. ${s}`)
-                    .join("  ")}`,
+                  type: "kb_retrieval",
+                  text: buildKbLogText(d),
+                  payload: d,
                 },
               ],
-            };
-          }),
-        step: (d) =>
-          appendToLast((m) => ({
-            ...m,
-            logs: [
-              ...m.logs,
-              {
-                type: "step",
-                text: `步骤完成「${d.task}」: ${d.result.slice(0, 200)}`,
-              },
-            ],
-          })),
-        answer: (d) => appendToLast((m) => ({ ...m, content: d.content, error: false })),
-        done: () => setSending(false),
-        error: (d) => appendToLast((m) => ({ ...m, content: d.message, error: true })),
-      }, controller.signal);
-    } catch (e) {
-      if ((e as Error).name === "AbortError") return;
-      appendToLast((m) => ({ ...m, content: (e as Error).message, error: true }));
-    } finally {
-      if (abortRef.current?.signal.aborted === false) abortRef.current = null;
-      setSending(false);
+            })),
+          plan: (d) =>
+            appendToLast((m) => {
+              const revised = m.logs.some((l) => l.type === "plan");
+              return {
+                ...m,
+                logs: [
+                  ...m.logs,
+                  {
+                    type: "plan",
+                    text: `${revised ? "计划修订 → " : "计划: "}${d.steps
+                      .map((s, i) => `${i + 1}. ${s}`)
+                      .join("  ")}`,
+                  },
+                ],
+              };
+            }),
+          step: (d) =>
+            appendToLast((m) => ({
+              ...m,
+              logs: [
+                ...m.logs,
+                {
+                  type: "step",
+                  text: `步骤完成「${d.task}」: ${d.result.slice(0, 200)}`,
+                },
+              ],
+            })),
+          answer: (d) => appendToLast((m) => ({ ...m, content: d.content, error: false })),
+          done: () => setSending(false),
+          error: (d) => appendToLast((m) => ({ ...m, content: d.message, error: true })),
+        }, controller.signal, extra);
+      } catch (e) {
+        if ((e as Error).name === "AbortError") return;
+        appendToLast((m) => ({ ...m, content: (e as Error).message, error: true }));
+      } finally {
+        if (abortRef.current?.signal.aborted === false) abortRef.current = null;
+        setSending(false);
+      }
+    },
+    [sending, currentId]
+  );
+
+  const send = useCallback(async () => {
+    const text = input.trim();
+    if (!text || sending || !currentId) return;
+    if (agentVars.length > 0 && !varsCollectedRef.current) {
+      varsForm.resetFields();
+      setPendingText(text);
+      setVarsModalOpen(true);
+      return;
     }
-  }, [input, sending, currentId]);
+    doSend(text, variables);
+  }, [input, sending, currentId, agentVars, variables, doSend, varsForm]);
+
+  const submitVars = async () => {
+    const values = (await varsForm.validateFields().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+    if (!values) return;
+    if (validateVariableValues(agentVars, values).length > 0) return;
+    varsCollectedRef.current = true;
+    setVariables(values);
+    setVarsModalOpen(false);
+    doSend(pendingText, values);
+  };
 
   return (
     <FadeContent blur duration={700} threshold={0.05} className="chat-page">
@@ -272,7 +455,7 @@ export default function TestChat() {
           />
         </div>
 
-        <Space style={{ marginBottom: 12 }}>
+        <Space style={{ marginBottom: 12 }} wrap>
           <span style={{ color: "#a9a6bd" }}>选择 Agent：</span>
           <Select
             style={{ width: 320 }}
@@ -288,6 +471,31 @@ export default function TestChat() {
               label: `${a.name}（${a.reasoning_mode}）`,
             }))}
           />
+          <span style={{ color: "#a9a6bd" }}>会话：</span>
+          <Select
+            style={{ width: 260 }}
+            value={currentConversationId ?? undefined}
+            placeholder="新建会话"
+            onChange={handleConversationChange}
+            options={[
+              { value: "__new__", label: "新建会话" },
+              ...conversations.map((c) => ({
+                value: c.id,
+                label: `${c.title || `会话 ${c.id}`}（${c.message_count ?? 0} 条）`,
+              })),
+            ]}
+          />
+          <Popconfirm
+            title="删除当前会话？"
+            description="删除后无法恢复，仅删除聊天记录"
+            onConfirm={handleDeleteConversation}
+            okText="删除"
+            cancelText="取消"
+          >
+            <Button size="small" danger disabled={!currentConversationId}>
+              删除会话
+            </Button>
+          </Popconfirm>
           <Button
             size="small"
             onClick={() => {
@@ -371,6 +579,29 @@ export default function TestChat() {
           />
         )}
       </div>
+
+      <Modal
+        title="填写对话变量"
+        open={varsModalOpen}
+        onOk={submitVars}
+        onCancel={() => setVarsModalOpen(false)}
+        okText="开始对话"
+        cancelText="取消"
+        maskClosable={false}
+      >
+        <Form form={varsForm} layout="vertical">
+          {agentVars.map((v) => (
+            <Form.Item
+              key={v.name}
+              name={v.name}
+              label={v.label}
+              rules={v.required ? [{ required: true, message: `请填写「${v.label}」` }] : undefined}
+            >
+              {renderVariableInput(v)}
+            </Form.Item>
+          ))}
+        </Form>
+      </Modal>
     </FadeContent>
   );
 }

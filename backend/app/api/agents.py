@@ -56,6 +56,7 @@ def _to_out(row: Agent) -> AgentOut:
         max_iterations=row.max_iterations,
         temperature=row.temperature,
         reasoning_effort=row.reasoning_effort,
+        variables=json.loads(row.variables_json or "[]"),
     )
 
 
@@ -71,6 +72,8 @@ def create_agent_api(body: AgentCreate, session: Session = Depends(get_session))
     _check_tools(session, body.tool_ids)
     data = body.model_dump()
     data["tool_ids"] = json.dumps(data["tool_ids"])
+    data["variables_json"] = json.dumps(body.variables or [])
+    del data["variables"]
     agent = Agent(**data)
     session.add(agent)
     session.commit()
@@ -97,6 +100,9 @@ def update_agent(agent_id: int, body: AgentUpdate, session: Session = Depends(ge
     if "tool_ids" in data:
         _check_tools(session, data["tool_ids"])
         data["tool_ids"] = json.dumps(data["tool_ids"])
+    if "variables" in data:
+        data["variables_json"] = json.dumps(data["variables"])
+        del data["variables"]
     for field, value in data.items():
         setattr(row, field, value)
     session.add(row)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -29,11 +29,14 @@ import { api, apiUpload } from "../api";
 import type {
   DatasetDocumentItem,
   DatasetItem,
+  DatasetSegmentItem,
   PreviewChunk,
   PreviewOut,
   Provider,
   RetrieveOut,
   RetrieveRequest,
+  SegmentListOut,
+  TaskItem,
 } from "../types";
 import GradientText from "../reactbits/TextAnimations/GradientText/GradientText";
 import TextType from "../reactbits/TextAnimations/TextType/TextType";
@@ -55,8 +58,11 @@ const SOURCE_META: Record<string, { color: string; label: string }> = {
 const MAX_FILE_SIZE = 20 * 1024 * 1024;
 const MAX_TEXT_SIZE = 100 * 1024;
 
+const ALLOWED_UPLOAD_EXTS = ["txt", "md", "pdf", "docx", "pptx", "xlsx"];
+
 const DEFAULT_INDEX_CONFIG = { chunk_size: 600, chunk_overlap: 60, separators: ["\n\n", "\n", "。"] };
 const DEFAULT_RETRIEVE_CONFIG = { search_method: "hybrid", top_k: 5, score_threshold: 0.3 };
+const DEFAULT_PARENT_CHUNK = { enabled: false, chunk_size: 1200, separators: ["\n\n", "\n"] };
 
 interface DatasetFormValues {
   name: string;
@@ -70,6 +76,10 @@ interface DatasetFormValues {
   search_method: string;
   top_k: number;
   score_threshold: number;
+  fusion?: string;
+  parent_chunk?: { enabled?: boolean; chunk_size?: number; separators?: string[] };
+  parent_backfill?: { enabled?: boolean; min_hits?: number };
+  rerank?: { enabled?: boolean; model?: string; top_n?: number };
 }
 
 function formatBytes(n: number): string {
@@ -151,6 +161,15 @@ export default function Datasets() {
   const [retrieving, setRetrieving] = useState(false);
   const [retrieveResult, setRetrieveResult] = useState<RetrieveOut | null>(null);
 
+  const [activeTab, setActiveTab] = useState("documents");
+  const [segments, setSegments] = useState<DatasetSegmentItem[]>([]);
+  const [segTotal, setSegTotal] = useState(0);
+  const [segPage, setSegPage] = useState(1);
+  const [segPageSize, setSegPageSize] = useState(10);
+  const [segLoading, setSegLoading] = useState(false);
+  const [segEnabled, setSegEnabled] = useState<Record<number, boolean>>({});
+  const parentChunkSeparatorsRef = useRef<string[]>(DEFAULT_PARENT_CHUNK.separators);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -187,19 +206,83 @@ export default function Datasets() {
     if (isDetail) loadDocs();
   }, [isDetail, loadDocs]);
 
+  const pollTask = useCallback(async (taskId: number): Promise<TaskItem | null> => {
+    for (let i = 0; i < 60; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      try {
+        const t = await api<TaskItem>(`/api/tasks/${taskId}`);
+        if (t.status === "succeeded" || t.status === "failed") return t;
+      } catch {
+        // 单次查询失败继续轮询
+      }
+    }
+    return null;
+  }, []);
+
+  const loadSegments = useCallback(async () => {
+    if (datasetId === null) return;
+    setSegLoading(true);
+    try {
+      const res = await api<SegmentListOut>(
+        `/api/datasets/${datasetId}/segments?page=${segPage}&page_size=${segPageSize}`
+      );
+      setSegments(res.items);
+      setSegTotal(res.total);
+      setSegEnabled((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const s of res.items) {
+          if (!(s.id in next)) {
+            next[s.id] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    } catch (e) {
+      message.error((e as Error).message);
+    } finally {
+      setSegLoading(false);
+    }
+  }, [datasetId, segPage, segPageSize]);
+
+  useEffect(() => {
+    if (isDetail && activeTab === "segments") loadSegments();
+  }, [isDetail, activeTab, loadSegments]);
+
   const dataset = items.find((d) => d.id === datasetId) ?? null;
 
   const openCreate = () => {
     setEditing(null);
+    parentChunkSeparatorsRef.current = DEFAULT_PARENT_CHUNK.separators;
     form.resetFields();
-    form.setFieldsValue({ ...DEFAULT_INDEX_CONFIG, ...DEFAULT_RETRIEVE_CONFIG });
+    form.setFieldsValue({
+      ...DEFAULT_INDEX_CONFIG,
+      ...DEFAULT_RETRIEVE_CONFIG,
+      fusion: "rrf",
+      parent_chunk: { ...DEFAULT_PARENT_CHUNK, separators: parentChunkSeparatorsRef.current },
+      parent_backfill: { enabled: false },
+      rerank: { enabled: false },
+    });
     setOpen(true);
   };
 
   const openEdit = (row: DatasetItem) => {
     setEditing(row);
-    const ic = (row.index_config ?? {}) as { chunk_size?: number; chunk_overlap?: number; separators?: string[] };
-    const rc = (row.retrieve_config ?? {}) as { search_method?: string; top_k?: number; score_threshold?: number };
+    const ic = (row.index_config ?? {}) as {
+      chunk_size?: number;
+      chunk_overlap?: number;
+      separators?: string[];
+      parent_chunk?: { enabled?: boolean; chunk_size?: number; separators?: string[] };
+    };
+    const rc = (row.retrieve_config ?? {}) as {
+      search_method?: string;
+      top_k?: number;
+      score_threshold?: number;
+      fusion?: string;
+      parent_backfill?: { enabled?: boolean; min_hits?: number; top_n?: number };
+      rerank?: { enabled?: boolean; model?: string; top_n?: number };
+    };
     form.setFieldsValue({
       name: row.name,
       description: row.description,
@@ -213,6 +296,27 @@ export default function Datasets() {
       top_k: rc.top_k,
       score_threshold: rc.score_threshold,
     });
+    if (ic.parent_chunk) {
+      parentChunkSeparatorsRef.current = ic.parent_chunk.separators ?? DEFAULT_PARENT_CHUNK.separators;
+      form.setFieldsValue({
+        parent_chunk: {
+          enabled: ic.parent_chunk.enabled ?? DEFAULT_PARENT_CHUNK.enabled,
+          chunk_size: ic.parent_chunk.chunk_size ?? DEFAULT_PARENT_CHUNK.chunk_size,
+          separators: parentChunkSeparatorsRef.current,
+        },
+      });
+    }
+    if (rc.fusion) form.setFieldsValue({ fusion: rc.fusion });
+    if (rc.parent_backfill) {
+      form.setFieldsValue({
+        parent_backfill: { enabled: rc.parent_backfill.enabled ?? false, min_hits: rc.parent_backfill.min_hits },
+      });
+    }
+    if (rc.rerank) {
+      form.setFieldsValue({
+        rerank: { enabled: rc.rerank.enabled ?? false, model: rc.rerank.model, top_n: rc.rerank.top_n },
+      });
+    }
     setOpen(true);
   };
 
@@ -230,11 +334,39 @@ export default function Datasets() {
         chunk_size: values.chunk_size,
         chunk_overlap: values.chunk_overlap,
         separators: values.separators,
+        ...(values.parent_chunk && (values.parent_chunk.enabled !== undefined || values.parent_chunk.chunk_size !== undefined)
+          ? {
+              parent_chunk: {
+                enabled: values.parent_chunk.enabled ?? DEFAULT_PARENT_CHUNK.enabled,
+                chunk_size: values.parent_chunk.chunk_size ?? DEFAULT_PARENT_CHUNK.chunk_size,
+                separators: parentChunkSeparatorsRef.current,
+              },
+            }
+          : {}),
       },
       retrieve_config: {
         search_method: values.search_method,
         top_k: values.top_k,
         score_threshold: values.score_threshold,
+        ...(values.fusion ? { fusion: values.fusion } : {}),
+        ...(values.parent_backfill &&
+        (values.parent_backfill.enabled !== undefined || values.parent_backfill.min_hits != null)
+          ? {
+              parent_backfill: {
+                enabled: values.parent_backfill.enabled ?? false,
+                ...(values.parent_backfill.min_hits != null ? { min_hits: values.parent_backfill.min_hits } : {}),
+              },
+            }
+          : {}),
+        ...(values.rerank && (values.rerank.enabled !== undefined || values.rerank.model || values.rerank.top_n != null)
+          ? {
+              rerank: {
+                enabled: values.rerank.enabled ?? false,
+                model: values.rerank.model ?? "",
+                top_n: values.rerank.top_n ?? 5,
+              },
+            }
+          : {}),
       },
     };
     try {
@@ -276,14 +408,25 @@ export default function Datasets() {
       return;
     }
     const ext = (file.name.split(".").pop() ?? "").toLowerCase();
-    if (!["txt", "md"].includes(ext)) {
-      message.error("仅支持 txt / md 文件");
+    if (!ALLOWED_UPLOAD_EXTS.includes(ext)) {
+      message.error("仅支持 txt / md / pdf / docx / pptx / xlsx 文件");
       return;
     }
     setUploading(true);
     try {
-      await apiUpload(`/api/datasets/${datasetId}/documents/upload`, file, file.name);
-      message.success("上传成功，开始切分索引");
+      const res = await apiUpload<{ task_id: number }>(
+        `/api/datasets/${datasetId}/documents/upload?async=true`,
+        file,
+        file.name
+      );
+      const t = await pollTask(res.task_id);
+      if (t === null) {
+        message.warning("任务超时，文档仍在后台处理，可稍后刷新查看");
+      } else if (t.status === "succeeded") {
+        message.success("上传成功，索引完成");
+      } else {
+        message.error(`索引失败：${t.error || "未知错误"}`);
+      }
       loadDocs();
     } catch (e) {
       message.error((e as Error).message);
@@ -306,16 +449,23 @@ export default function Datasets() {
     }
     setTextLoading(true);
     try {
-      await api(`/api/datasets/${datasetId}/documents/text`, {
+      const res = await api<{ task_id: number }>(`/api/datasets/${datasetId}/documents/text?async=true`, {
         method: "POST",
         body: JSON.stringify({
           content: values.content,
           name: values.name || undefined,
         }),
       });
-      message.success("已创建，开始切分索引");
-      setTextOpen(false);
-      textForm.resetFields();
+      const t = await pollTask(res.task_id);
+      if (t === null) {
+        message.warning("任务超时，文档仍在后台处理，可稍后刷新查看");
+      } else if (t.status === "succeeded") {
+        message.success("已创建，索引完成");
+        setTextOpen(false);
+        textForm.resetFields();
+      } else {
+        message.error(`索引失败：${t.error || "未知错误"}`);
+      }
       loadDocs();
     } catch (e) {
       message.error((e as Error).message);
@@ -343,6 +493,33 @@ export default function Datasets() {
       await api(`/api/datasets/${datasetId}/documents/${docId}`, { method: "DELETE" });
       message.success("已删除");
       loadDocs();
+    } catch (e) {
+      message.error((e as Error).message);
+    }
+  };
+
+  const toggleSegment = async (seg: DatasetSegmentItem, enabled: boolean) => {
+    if (datasetId === null) return;
+    setSegEnabled((prev) => ({ ...prev, [seg.id]: enabled }));
+    try {
+      await api(`/api/datasets/${datasetId}/segments/${seg.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      });
+    } catch (e) {
+      setSegEnabled((prev) => ({ ...prev, [seg.id]: !enabled }));
+      message.error((e as Error).message);
+    }
+  };
+
+  const removeSegment = async (segId: number) => {
+    if (datasetId === null) return;
+    try {
+      await api(`/api/datasets/${datasetId}/segments/${segId}`, { method: "DELETE" });
+      message.success("已删除");
+      loadSegments();
+      loadDocs();
+      load();
     } catch (e) {
       message.error((e as Error).message);
     }
@@ -480,6 +657,71 @@ export default function Datasets() {
     },
   ];
 
+  const segmentColumns: TableColumnsType<DatasetSegmentItem> = [
+    {
+      title: "文档名",
+      dataIndex: "document_name",
+      width: 200,
+      ellipsis: true,
+    },
+    {
+      title: "段号",
+      dataIndex: "chunk_index",
+      width: 90,
+      render: (v: number) => `第 ${v} 段`,
+    },
+    {
+      title: "内容",
+      dataIndex: "content",
+      render: (v: string) => (
+        <pre
+          style={{
+            margin: 0,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            fontFamily: "inherit",
+            fontSize: 13,
+            display: "-webkit-box",
+            WebkitLineClamp: 2,
+            WebkitBoxOrient: "vertical",
+            overflow: "hidden",
+          }}
+        >
+          {v}
+        </pre>
+      ),
+    },
+    {
+      title: "Tokens",
+      dataIndex: "tokens",
+      width: 90,
+    },
+    {
+      title: "启用",
+      dataIndex: "enabled",
+      width: 80,
+      render: (_, row) => (
+        <Switch
+          size="small"
+          checked={segEnabled[row.id] ?? true}
+          onChange={(checked) => toggleSegment(row, checked)}
+        />
+      ),
+    },
+    {
+      title: "操作",
+      key: "actions",
+      width: 90,
+      render: (_, row) => (
+        <Popconfirm title="确认删除该切片？" description="将从检索索引中移除" onConfirm={() => removeSegment(row.id)}>
+          <Button size="small" danger>
+            删除
+          </Button>
+        </Popconfirm>
+      ),
+    },
+  ];
+
   if (isDetail) {
     if (loading && !dataset) {
       return (
@@ -541,6 +783,8 @@ export default function Datasets() {
         </div>
 
         <Tabs
+          activeKey={activeTab}
+          onChange={setActiveTab}
           items={[
             {
               key: "documents",
@@ -548,7 +792,7 @@ export default function Datasets() {
               children: (
                 <div>
                   <Upload.Dragger
-                    accept=".txt,.md"
+                    accept=".txt,.md,.pdf,.docx,.pptx,.xlsx"
                     multiple={false}
                     showUploadList={false}
                     disabled={uploading}
@@ -562,7 +806,7 @@ export default function Datasets() {
                       <InboxOutlined />
                     </p>
                     <p className="ant-upload-text">点击或拖拽文件到此处上传</p>
-                    <p className="ant-upload-hint">支持 txt / md，最大 20MB；上传后自动切分并索引</p>
+                    <p className="ant-upload-hint">支持 txt/md/pdf/docx/pptx/xlsx，最大 20MB；上传后自动切分并索引</p>
                   </Upload.Dragger>
 
                   <div style={{ marginBottom: 16 }}>
@@ -581,6 +825,34 @@ export default function Datasets() {
                     columns={docColumns}
                     pagination={{ pageSize: 10, showTotal: (total) => `共 ${total} 条` }}
                     locale={{ emptyText: "暂无文档，上传文件或创建文本开始" }}
+                  />
+                </div>
+              ),
+            },
+            {
+              key: "segments",
+              label: "切片管理",
+              children: (
+                <div>
+                  <div style={{ color: "#a9a6bd", fontSize: 12, marginBottom: 12 }}>
+                    共 {segTotal} 个切片 · 禁用或删除后立即生效，检索时跳过对应切片
+                  </div>
+                  <Table
+                    rowKey="id"
+                    size="middle"
+                    dataSource={segments}
+                    loading={segLoading}
+                    columns={segmentColumns}
+                    pagination={{
+                      current: segPage,
+                      pageSize: segPageSize,
+                      total: segTotal,
+                      showTotal: (total) => `共 ${total} 条`,
+                      onChange: (page, pageSize) => {
+                        setSegPage(page);
+                        setSegPageSize(pageSize);
+                      },
+                    }}
                   />
                 </div>
               ),
@@ -655,7 +927,8 @@ export default function Datasets() {
                           <div style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}>
                             方法 {retrieveResult.config_used.search_method} · Top K{" "}
                             {retrieveResult.config_used.top_k} · 分数阈值{" "}
-                            {retrieveResult.config_used.score_threshold ?? "默认"} · 命中{" "}
+                            {retrieveResult.config_used.score_threshold ?? "默认"} · 融合{" "}
+                            {retrieveResult.config_used.fusion ?? "rrf"} · 命中{" "}
                             {retrieveResult.total} 条
                           </div>
                         }
@@ -1009,6 +1282,21 @@ export default function Datasets() {
                     <Form.Item name="separators" label="分隔符（回车分隔多个）">
                       <Select mode="tags" tokenSeparators={[",", "，"]} placeholder="输入分隔符后回车" />
                     </Form.Item>
+                    <Form.Item
+                      name={["parent_chunk", "enabled"]}
+                      label="父块切分"
+                      valuePropName="checked"
+                      extra="启用后为长文档生成父块，检索命中子块时可回填父块上下文"
+                    >
+                      <Switch />
+                    </Form.Item>
+                    <Form.Item
+                      name={["parent_chunk", "chunk_size"]}
+                      label="父块大小（字符）"
+                      extra="600 - 8000，默认 1200"
+                    >
+                      <InputNumber min={600} max={8000} style={{ width: "100%" }} />
+                    </Form.Item>
                   </>
                 ),
               },
@@ -1032,6 +1320,48 @@ export default function Datasets() {
                     </Form.Item>
                     <Form.Item name="score_threshold" label="分数阈值" extra="0 - 1，默认 0.3">
                       <InputNumber min={0} max={1} step={0.05} style={{ width: "100%" }} />
+                    </Form.Item>
+                    <Form.Item name="fusion" label="融合方式" extra="向量与关键词打分融合算法，默认 rrf">
+                      <Select
+                        options={[
+                          { value: "rrf", label: "rrf（倒数排名融合）" },
+                          { value: "minmax", label: "minmax（归一化加权）" },
+                        ]}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name={["parent_backfill", "enabled"]}
+                      label="父块回填"
+                      valuePropName="checked"
+                      extra="命中子块时回填父块内容一并返回"
+                    >
+                      <Switch />
+                    </Form.Item>
+                    <Form.Item
+                      name={["parent_backfill", "min_hits"]}
+                      label="父块回填最小命中数"
+                      extra="子块命中数达到该值才回填父块，1 - 10"
+                    >
+                      <InputNumber min={1} max={10} style={{ width: "100%" }} />
+                    </Form.Item>
+                    <Form.Item
+                      name={["rerank", "enabled"]}
+                      label="重排（Rerank）"
+                      valuePropName="checked"
+                      extra="检索后用 LLM 重排模型精排结果"
+                    >
+                      <Switch />
+                    </Form.Item>
+                    <Form.Item name={["rerank", "model"]} label="重排模型">
+                      <Select
+                        options={[
+                          { value: "bge-reranker-v2-m3", label: "bge-reranker-v2-m3" },
+                          { value: "bge-reranker-base", label: "bge-reranker-base" },
+                        ]}
+                      />
+                    </Form.Item>
+                    <Form.Item name={["rerank", "top_n"]} label="重排保留条数" extra="1 - 50，默认 5">
+                      <InputNumber min={1} max={50} style={{ width: "100%" }} />
                     </Form.Item>
                   </>
                 ),

@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { message } from "antd";
 import { api } from "../api";
 import Datasets from "../pages/Datasets";
 import type { DatasetItem } from "../types";
 
-const { mockNavigate } = vi.hoisted(() => ({ mockNavigate: vi.fn() }));
+const { mockNavigate, mockParams } = vi.hoisted(() => ({
+  mockNavigate: vi.fn(),
+  mockParams: {} as Record<string, string>,
+}));
 
 vi.mock("react-router-dom", () => ({
   useNavigate: () => mockNavigate,
-  useParams: () => ({}),
+  useParams: () => mockParams,
 }));
 
 vi.mock("../api", () => ({
@@ -59,6 +63,7 @@ function mockDatasetsApi(items: DatasetItem[]) {
 describe("Datasets 列表页", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    for (const k of Object.keys(mockParams)) delete mockParams[k];
     mockDatasetsApi([]);
   });
 
@@ -97,5 +102,35 @@ describe("Datasets 列表页", () => {
     await waitFor(() => {
       expect(vi.mocked(message.error)).toHaveBeenCalledWith("接口挂了");
     });
+  });
+});
+
+describe("Datasets 详情页", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockParams.id = "1";
+  });
+
+  it("切片管理 tab 展示分页切片列表", async () => {
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === "/api/datasets") return [makeDataset()];
+      if (path === "/api/datasets/1/documents") return [];
+      if (path.startsWith("/api/datasets/1/segments")) {
+        return {
+          total: 2,
+          items: [
+            { id: 11, dataset_id: 1, document_id: 2, document_name: "a.txt", chunk_index: 0, content: "第一个切片内容", tokens: 12 },
+            { id: 12, dataset_id: 1, document_id: 2, document_name: "a.txt", chunk_index: 1, content: "第二个切片内容", tokens: 8 },
+          ],
+        };
+      }
+      return [];
+    });
+    render(<Datasets />);
+    await userEvent.click(await screen.findByRole("tab", { name: "切片管理" }));
+    expect(await screen.findByText("第一个切片内容")).toBeInTheDocument();
+    expect(screen.getByText("第二个切片内容")).toBeInTheDocument();
+    expect(screen.getAllByText("a.txt").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("共 2 条")).toBeInTheDocument();
   });
 });

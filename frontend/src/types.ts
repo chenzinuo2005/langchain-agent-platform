@@ -47,6 +47,45 @@ export interface AgentItem {
   max_iterations: number;
   temperature: number | null;
   reasoning_effort: string | null;
+  variables?: AgentVariables[];
+  published?: boolean;
+  share_token?: string;
+}
+
+export interface ConversationItem {
+  id: number;
+  agent_id: number;
+  title: string;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+  message_count?: number;
+}
+
+export interface ConversationMessage {
+  id: number;
+  conversation_id: number;
+  role: string;
+  content: string;
+  created_at: string;
+}
+
+export interface ShareMeta {
+  name: string;
+  description: string;
+}
+
+export interface AgentVariableOption {
+  label: string;
+  value: string | number;
+}
+
+export interface AgentVariables {
+  name: string;
+  label: string;
+  type: "text" | "textarea" | "number" | "select";
+  required: boolean;
+  options?: (AgentVariableOption | string)[];
 }
 
 export interface WorkflowItem {
@@ -101,6 +140,11 @@ export interface DatasetSegmentItem {
   tokens: number;
 }
 
+export interface SegmentListOut {
+  total: number;
+  items: DatasetSegmentItem[];
+}
+
 export interface RetrieveRequest {
   query: string;
   top_k?: number;
@@ -123,9 +167,19 @@ export interface RetrieveOut {
     search_method: string;
     top_k: number;
     score_threshold: number | null;
+    fusion?: string | null;
   };
   total: number;
   hits: RetrieveHit[];
+}
+
+export interface TaskItem {
+  id: number;
+  type: string;
+  status: string;
+  error: string;
+  result_json: string;
+  created_at: string;
 }
 
 export interface PreviewChunk {
