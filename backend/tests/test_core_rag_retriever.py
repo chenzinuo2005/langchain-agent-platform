@@ -369,6 +369,49 @@ class TestRetrieveHybrid:
         assert "economy 库仅支持 keyword" in ei.value.detail
 
 
+class TestEconomyDefaultDowngrade:
+    """economy 库默认 retrieve_config.search_method=hybrid：调用方未显式指定时应降级 keyword。"""
+
+    def test_economy_no_search_method_downgrades_to_keyword(self, session, fake_embedder):
+        ds = _make_dataset(session, technique="economy",
+                           retrieve_config='{"search_method": "hybrid"}')
+        doc = DatasetDocument(dataset_id=ds.id, name="d", content="x")
+        session.add(doc)
+        session.commit()
+        session.refresh(doc)
+        _make_segment(session, ds, doc, SHORT)
+        result = retriever.retrieve(session, ds, QUERY)   # 不传 search_method → 不再 400
+        assert len(result) == 1
+        assert result[0]["source"] == "keyword"
+
+    def test_economy_no_search_method_empty_config(self, session, fake_embedder):
+        # 无 retrieve_config 时兜底默认 hybrid → 同样降级 keyword
+        ds = _make_dataset(session, technique="economy")
+        doc = DatasetDocument(dataset_id=ds.id, name="d", content="x")
+        session.add(doc)
+        session.commit()
+        session.refresh(doc)
+        _make_segment(session, ds, doc, SHORT)
+        result = retriever.retrieve(session, ds, QUERY)
+        assert result and result[0]["source"] == "keyword"
+
+    def test_economy_explicit_hybrid_still_400(self, session, fake_embedder):
+        ds = _make_dataset(session, technique="economy",
+                           retrieve_config='{"search_method": "hybrid"}')
+        with pytest.raises(HTTPException) as ei:
+            retriever.retrieve(session, ds, QUERY, search_method="hybrid")
+        assert ei.value.status_code == 400
+        assert "economy 库仅支持 keyword" in ei.value.detail
+
+    def test_economy_explicit_vector_still_400(self, session, fake_embedder):
+        ds = _make_dataset(session, technique="economy",
+                           retrieve_config='{"search_method": "hybrid"}')
+        with pytest.raises(HTTPException) as ei:
+            retriever.retrieve(session, ds, QUERY, search_method="vector")
+        assert ei.value.status_code == 400
+        assert "economy 库仅支持 keyword" in ei.value.detail
+
+
 class TestRetrieveValidation:
     def test_invalid_method_400(self, session, fake_embedder):
         ds, _, _, _ = _seed_basic(session)

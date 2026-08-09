@@ -673,8 +673,16 @@ def dataset_retrieve(
         score_threshold=body.score_threshold,
         search_method=body.search_method,
     )
+    method = body.search_method or cfg.get("search_method") or "hybrid"
+    # 与 retriever 降级逻辑对齐：economy 库未显式指定方法时默认 hybrid 实际执行 keyword
+    if (
+        body.search_method is None
+        and dataset.indexing_technique == "economy"
+        and method == "hybrid"
+    ):
+        method = "keyword"
     config_used = {
-        "search_method": body.search_method or cfg.get("search_method", "hybrid"),
+        "search_method": method,
         "top_k": body.top_k if body.top_k is not None else cfg.get("top_k", 5),
         "score_threshold": (
             body.score_threshold

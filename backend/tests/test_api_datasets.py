@@ -686,6 +686,39 @@ def test_retrieve_economy_vector_rejected(client):
     assert resp.status_code == 400
 
 
+def test_retrieve_economy_default_downgrade_to_keyword(client):
+    """economy 库（默认 retrieve_config hybrid）不传 search_method →
+    config_used 回显 keyword 且 hits source == keyword（与 retriever 降级一致）。"""
+    provider = make_provider(client)
+    ds = make_dataset(client, provider_id=provider["id"], indexing_technique="economy")
+    assert ds["retrieve_config"]["search_method"] == "hybrid"
+    upload_text_doc(client, ds["id"], DOC_A, name="a.txt")
+    resp = client.post(f"/api/datasets/{ds['id']}/retrieve", json={"query": "alpha"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["config_used"]["search_method"] == "keyword"
+    assert body["total"] > 0
+    assert all(h["source"] == "keyword" for h in body["hits"])
+    # 显式传 hybrid 仍按现状 400
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/retrieve",
+        json={"query": "alpha", "search_method": "hybrid"},
+    )
+    assert resp.status_code == 400
+    assert "economy" in resp.json()["detail"]
+
+
+def test_retrieve_high_quality_default_echoes_hybrid(client):
+    """high_quality 库不传 search_method → config_used 回显配置值 hybrid。"""
+    ds, a, _ = _seed_two_docs(client)
+    resp = client.post(f"/api/datasets/{ds['id']}/retrieve", json={"query": "alpha"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["config_used"]["search_method"] == "hybrid"
+    assert body["total"] > 0
+    assert all(h["source"] == "hybrid" for h in body["hits"])
+
+
 def test_retrieve_dim_mismatch(client):
     ds, a, b = _seed_two_docs(client)
     with Session(engine) as session:

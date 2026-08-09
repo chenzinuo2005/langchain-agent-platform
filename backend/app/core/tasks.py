@@ -4,12 +4,40 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from sqlmodel import Session, update
+from sqlmodel import Session, select, update
 
 from app.db import engine
-from app.models import Task
+from app.models import DatasetDocument, Task
 
 logger = logging.getLogger(__name__)
+
+
+class TaskIndexFailed(RuntimeError):
+    """索引任务内存在 status=failed 文档时抛出：worker 据此把 task 置 failed 并回写失败文档数。"""
+
+    def __init__(self, message: str, failed_documents: int):
+        super().__init__(message)
+        self.failed_documents = failed_documents
+
+
+def _check_indexed_docs(doc_ids: list[int]) -> None:
+    """独立 Session 查文档索引终态：存在 status=failed 的文档 → 抛 TaskIndexFailed。
+
+    index_document 内部捕获异常置文档 failed 后不重抛（indexer.py），
+    这里在 handler 侧兜底，保证 task 终态与文档状态一致。
+    """
+    if not doc_ids:
+        return
+    with Session(engine) as session:
+        failed = session.exec(
+            select(DatasetDocument)
+            .where(DatasetDocument.id.in_(doc_ids), DatasetDocument.status == "failed")
+            .order_by(DatasetDocument.id)
+        ).all()
+    if not failed:
+        return
+    first_error = (failed[0].error or "文档索引失败")[:500]
+    raise TaskIndexFailed(first_error, len(failed))
 
 
 # task_type -> async handler；本轮经 register_handler 接入真实处理
@@ -36,6 +64,8 @@ async def _handle_index_doc(payload: dict) -> dict:
     from app.api.datasets import _run_index
 
     await asyncio.to_thread(_run_index, dataset_id, doc_id)
+    # 索引内部失败仅置文档 failed 不抛错，此处兜底：文档 failed → task 也 failed
+    _check_indexed_docs([doc_id])
     return {"dataset_id": dataset_id, "doc_id": doc_id, "indexed": True}
 
 
@@ -49,6 +79,8 @@ async def _handle_index_dataset(payload: dict) -> dict:
     from app.api.datasets import _run_index_docs
 
     await asyncio.to_thread(_run_index_docs, dataset_id, doc_ids)
+    # 任一文档索引 failed → 整个全库重建任务置 failed
+    _check_indexed_docs(doc_ids)
     return {"dataset_id": dataset_id, "documents": len(doc_ids)}
 
 
@@ -165,6 +197,15 @@ class TaskWorker:
         try:
             result = await self._run(task.type, payload)
             self._finish(task_id, status="succeeded", result=result)
+        except TaskIndexFailed as exc:
+            # 文档索引失败兜底：task 置 failed，result_json 回写失败文档数，error 取首条文档错误
+            logger.error("任务文档索引失败 task_id=%s type=%s: %s", task_id, task.type, exc)
+            self._finish(
+                task_id,
+                status="failed",
+                result={"failed_documents": exc.failed_documents},
+                error=str(exc)[:500],
+            )
         except Exception as exc:
             logger.error("任务失败 task_id=%s type=%s: %s", task_id, task.type, exc)
             self._finish(task_id, status="failed", error=str(exc)[:2000])

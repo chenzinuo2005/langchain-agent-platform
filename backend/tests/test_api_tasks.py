@@ -170,6 +170,55 @@ def test_async_reindex_missing_doc_404(client):
     assert client.post(f"/api/datasets/{ds['id']}/documents/999/reindex?async=true").status_code == 404
 
 
+def test_async_upload_index_failure_marks_task_failed(client):
+    """high_quality 库 provider_id 指向不存在的 provider → 文档索引 failed →
+    index_doc 异步任务终态必须 failed 且 error 非空、result_json 含失败文档数。"""
+    provider = make_provider(client)
+    ds = make_dataset(client, provider_id=provider["id"], indexing_technique="high_quality")
+    # 直接改 DB 把 provider_id 置为不存在的 id：conftest fake_embeddings 不会生效（provider 缺失即抛错）
+    with Session(engine) as session:
+        row = session.get(Dataset, ds["id"])
+        row.provider_id = 999999
+        session.add(row)
+        session.commit()
+    resp = client.post(
+        f"/api/datasets/{ds['id']}/documents/upload?async=true",
+        files={"file": ("a.txt", DOC_A.encode("utf-8"), "text/plain")},
+    )
+    assert resp.status_code == 200
+    task = _wait_task(resp.json()["task_id"])
+    assert task.status == "failed"
+    assert task.error
+    assert json.loads(task.result_json)["failed_documents"] == 1
+    # 文档侧状态与 task 一致
+    rows = client.get(f"/api/datasets/{ds['id']}/documents").json()
+    assert len(rows) == 1 and rows[0]["status"] == "failed"
+    assert rows[0]["error"]
+
+
+def test_async_reindex_dataset_failure_marks_task_failed(client):
+    """全库重建（index_dataset）：任一文档索引 failed → task 置 failed 且失败文档数正确。"""
+    provider = make_provider(client)
+    ds = make_dataset(client, provider_id=provider["id"], indexing_technique="high_quality")
+    with Session(engine) as session:
+        row = session.get(Dataset, ds["id"])
+        row.provider_id = 999999
+        session.add(row)
+        session.commit()
+    # 先同步上传两篇文档落库（同步索引同样会 failed，但只用于构造文档）
+    for name in ("a.txt", "b.txt"):
+        client.post(
+            f"/api/datasets/{ds['id']}/documents/upload",
+            files={"file": (name, DOC_A.encode("utf-8"), "text/plain")},
+        )
+    resp = client.post(f"/api/datasets/{ds['id']}/reindex?async=true")
+    assert resp.status_code == 200
+    task = _wait_task(resp.json()["task_id"])
+    assert task.status == "failed"
+    assert task.error
+    assert json.loads(task.result_json)["failed_documents"] == 2
+
+
 # ---------------------------------------------------------------------------
 # worker 单测（asyncio 独立事件循环）
 # ---------------------------------------------------------------------------

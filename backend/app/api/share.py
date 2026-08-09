@@ -29,6 +29,7 @@ class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessage]
     stream: bool = False
+    variables: dict = {}
 
 
 def _get_agent_by_token(session: Session, token: str) -> Agent:
@@ -110,7 +111,8 @@ async def chat_completions(
     last = body.messages[-1]
     history = [ChatMessage(role=m.role, content=m.content) for m in body.messages[:-1]]
     compat = ShareChatRequest(message=last.content, history=history)
-    variables = _merge_variables(agent, {}, None)
+    # OpenAI 兼容体 variables 透传（可选，缺省 {}），与 share chat 端点一致地校验必填变量
+    variables = _merge_variables(agent, body.variables or {}, None)
     chat_id = f"chatcmpl-{uuid.uuid4().hex}"
 
     if body.stream:

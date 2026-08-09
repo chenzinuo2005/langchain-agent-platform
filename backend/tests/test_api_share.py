@@ -230,3 +230,29 @@ def test_chat_completions_plan_execute(client, fake_chat_llm):
     )
     assert resp.status_code == 200
     assert resp.json()["choices"][0]["message"]["content"] == "成功回复"
+
+
+def test_chat_completions_variables(client, fake_chat_llm):
+    """OpenAI 兼容端点：带必填变量的 agent 必须透传 variables——缺省 422，携带后通过校验。"""
+    p = make_provider(client)
+    agent = make_agent(client, p["id"], name="兼容变量")
+    _set_agent_variables(client, agent["id"], [{"name": "客户名", "label": "客户名", "required": True}])
+    token = _publish(client, agent["id"])["share_url"].split("/")[-1]
+    # 不带 variables → 422 缺少必填变量
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={"model": token, "messages": [{"role": "user", "content": "你好"}]},
+    )
+    assert resp.status_code == 422
+    assert "缺少必填变量" in resp.json()["detail"]
+    # 带 variables → 校验通过，fake LLM 正常返回 200
+    resp = client.post(
+        "/api/v1/chat/completions",
+        json={
+            "model": token,
+            "messages": [{"role": "user", "content": "你好"}],
+            "variables": {"客户名": "张三"},
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "成功回复"

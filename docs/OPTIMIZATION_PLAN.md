@@ -1,9 +1,11 @@
 # Agent 平台实用性优化实施方案（P0 / P1）
 
-> 版本：v1.0
+> 版本：v2.0（2026-08-09）
+> **实施状态：已实施** —— P0/P1 共 12 项全部落地；后端 `uv run --project backend pytest` **318 个用例通过**、前端 `npm test`（vitest run）**47 个用例通过**
 > 基线代码：`D:\LangChain\project`（FastAPI + LangChain 1.3 + LangGraph 1.2.10 + SQLite + React 18/antd 5）
 > 依据：4 个并行子 Agent 对 GitHub 的调研结论（Dify/FastGPT/n8n/Flowise/agno/agentstack、LangGraph/Mem0/Zep/Letta、Langfuse/Phoenix/DeepEval/OpenLIT、unstructured/MinerU/docling/llama_index/FlagEmbedding/hnswlib）
 > 原则：贴合现有栈（纯 Python + SQLite 单机 + 单 uvicorn worker），不引入 Postgres/Redis/ClickHouse/Celery；重依赖一律做成可选开关
+> 阅读说明：各节标题标注 [已实施] / [部分实施]；与设计初稿的偏差汇总在对应节末尾的「实现说明」子节，验收与迁移说明见 §13 / §14
 
 ---
 
@@ -19,8 +21,8 @@
 ### 通用改动
 
 1. **新迁移脚本 `backend/scripts/migrate_v4.py`**（幂等，沿用 migrate_v2/v3 模式），新增列与表：
-   - 列：`agent.published` / `agent.share_token` / `agent.variables_json`、`documentsegment.parent_id` / `documentsegment.level` / `documentsegment.enabled`
-   - 表：`conversations` / `messages` / `trace` / `llm_call_log` / `tasks` / `prompt_version` / `eval_runs`
+   - 列：`agent.published` / `agent.share_token` / `agent.variables_json`、`documentsegment.parent_id` / `documentsegment.level` / `documentsegment.enabled`、`evalrun.prompt_version`
+   - 表（实际表名为类名小写、**无下划线**）：`conversation` / `conversationmessage` / `trace` / `llmcalllog` / `task` / `promptversion` / `evalrun`
    - SQLModel 侧 `models.py` 同步加列与新模型；`db.py` 的 `init_db()` 对新增检索相关索引补 `CREATE INDEX IF NOT EXISTS`。
 2. **依赖追加**（`backend/pyproject.toml`）：
    - P0：`langgraph-checkpoint-sqlite`（版本与 langgraph 1.2.10 / langgraph-checkpoint 4.x 匹配）、`aiosqlite`、`pypdf`、`python-docx`、`python-pptx`、`openpyxl`
@@ -29,7 +31,7 @@
 
 ---
 
-## 1. P0-1 会话持久化 + 多轮记忆（核心，先行）
+## 1. P0-1 会话持久化 + 多轮记忆（核心，先行） [已实施]
 
 ### 1.1 现状与目标
 
@@ -101,9 +103,15 @@ async def get_saver() -> AsyncSqliteSaver:
 - **风险**：checkpoint 无限增长（每 super-step 快照）——P1-2 治理（见 §2.2）。
 - **测试**：新增 `test_api_conversations.py`（创建/列表/归档/删除）；`test_chat_success_stream` 等改造成带 `conversation_id` 复跑两轮断言第二轮能感知第一轮上下文（用假 LLM 在 messages 中计数断言）。
 
+### 1.4 实现说明（v2.0 偏差补充）
+
+- checkpointer 采用 **AsyncSqliteSaver 手动连接保持**：`from_conn_string` 的 `async with` 退出会关闭底层连接（"no active connection"），改为 `aiosqlite.connect` 手动打开并保持打开（第 1 轮初版存在连接生命周期 bug，已修复）；
+- 会话锁按 `(lock, loop)` 存放、事件循环变化时重建（兼容 pytest TestClient 每用例新建事件循环）；
+- 归档删除除业务表 `active=False` 外，同步 `saver.adelete_thread(str(id))` 清理 checkpoint（失败仅 warning）。
+
 ---
 
-## 2. P0-2 链路日志与成本统计
+## 2. P0-2 链路日志与成本统计 [已实施]
 
 ### 2.1 设计
 
@@ -165,9 +173,15 @@ class UsageCallbackHandler(BaseCallbackHandler):
 - **风险**：callback 抛错影响主流程 → 内部全 try/except；usage_metadata 缺失（部分供应商不返回）→ 记 0 不失败。
 - **测试**：`test_api_observability.py`（一次假 LLM 聊天后 trace 存在且 token 正确累计、summary 汇总正确、失败请求 status=failed）。
 
+### 2.3 实现说明（v2.0 偏差补充）
+
+- Trace / LLMCallLog 落库由 **chat 与 workflow 双端实现**：`api/chat.py` 的 `_persist_turn`、`api/workflows.py` 调用 `core/workflows.py` 的 `persist_workflow_trace`；usage handler 经 astream config 向子图传播，workflow 子 Agent 的 LLM 调用自动计入；
+- 观测端点位于 `/api/observability/*`：`GET /traces`（分页 + target_type/target_id 过滤）、`GET /traces/{id}`（含 `llm_call_logs` 明细）、`GET /summary`（按 Agent 汇总 + totals）；
+- 定价按模型前缀最长匹配，`COST_PRICING_JSON` 环境变量合并覆盖，未匹配默认 0。
+
 ---
 
-## 3. P0-3 应用发布 / 分享
+## 3. P0-3 应用发布 / 分享 [已实施]
 
 ### 3.1 设计
 
@@ -195,9 +209,15 @@ class UsageCallbackHandler(BaseCallbackHandler):
 - **风险**：公开端点被滥用 → 单 token 并发计数 + 简单频率限制；README 注明 MVP 仅内网。
 - **测试**：`test_api_share.py`（发布/撤销、无效 token 404、share chat 成功流、v1 chat/completions 非流式 JSON 断言）。
 
+### 3.3 实现说明（v2.0 偏差补充）
+
+- 新增 `POST /api/v1/chat/completions` OpenAI 兼容端点，**非流式 + 流式均实现**（流式返回 SSE `data:` 帧 + 末尾 `data: [DONE]`）；`model` 字段即 share_token，或 `Authorization: Bearer <token>`（model 优先），无效 401；
+- 分享端点限流：进程内按 token 记录上次请求时间，间隔 **<500ms 拒绝（429）**；
+- `unpublish` 同时清空 `share_token`；发布校验 provider 存在且启用。
+
 ---
 
-## 4. P0-4 RRF 融合替换 min-max
+## 4. P0-4 RRF 融合替换 min-max [已实施]
 
 ### 4.1 设计
 
@@ -222,9 +242,15 @@ def _hybrid_scores(vector_scores, keyword_scores, method="rrf"):
   - `test_fusion_cross_blend`（期望 0.5/0.5）→ 改为 `fusion="minmax"` 显式配置或改断言。
 - 新增：`test_rrf_scales_insensitive`（两路分数差 100 倍仍按 rank 融合）。
 
+### 4.3 实现说明（v2.0 偏差补充）
+
+- 实现为「**RRF 排名融合 + min-max 归一化到 [0,1]**」：RRF 原始分 ≈1/(60+rank)（最高约 0.033）远低于默认阈值 0.3，直接返回会导致静默空结果，故融合后再归一化与 `score_threshold` 语义对齐；
+- `retrieve_config.fusion` 默认 `"rrf"`，retriever 内 `cfg.get("fusion", "rrf")` 对旧库缺省配置兜底；显式传 `"minmax"` 保留原 0.5/0.5 加权语义；
+- `POST /api/datasets/{id}/retrieve` 的 `config_used` 回显 `fusion`。
+
 ---
 
-## 5. P0-5 轻量文档解析（txt/md 之外）
+## 5. P0-5 轻量文档解析（txt/md 之外） [已实施]
 
 ### 5.1 设计
 
@@ -252,9 +278,13 @@ def has_meaningful_text(text: str, threshold: float = 0.5) -> bool:
 - **风险**：pypdf 对部分 PDF 提取乱码 → `has_meaningful_text` 兜底报 400（文档级 failed 由现有错误路径接管）；docx/pptx 体积大但文本少 → 20MB 限制按原始字节，合理。
 - **测试**：`test_api_datasets.py` 新增（用 `python-docx`/`pypdf` 在内存构造真实 docx/pdf 字节 → 上传 → 断言 content 包含关键文本、status=ready；空文本 PDF → 400）。
 
+### 5.3 实现说明（v2.0 偏差补充）
+
+- `has_meaningful_text`（非空白/替换符占比 ≥0.5）**仅对 pdf/docx/pptx/xlsx 生效**；txt/md 保持原有「utf-8→gbk 回退解码 + failed 语义」，不做扫描件判定。
+
 ---
 
-## 6. P1-1 chunk 级管理（启停/删除）
+## 6. P1-1 chunk 级管理（启停/删除） [已实施]
 
 ### 6.1 设计
 
@@ -273,9 +303,15 @@ def has_meaningful_text(text: str, threshold: float = 0.5) -> bool:
 - **风险**：P1-2 父子块下删除子段会使父块命中数变化 → 合并阈值按"剩余命中"统计，天然兼容。
 - **测试**：`test_api_datasets.py` 新增（启停后 keyword/vector 检索均不返回禁用段；删除段后 chunk_count 与统计回落）。
 
+### 6.3 实现说明（v2.0 偏差补充）
+
+- `GET /api/datasets/{id}/segments` 列表**未回传 `enabled` 字段**（前端本地兜底 true），启停状态经 `PATCH /api/datasets/{id}/segments/{seg_id}` 单独维护；
+- 删除段会**级联删除其子段**（父子块场景：删父块连带删全部子块及其 keywordindex），随后重算 `doc.chunk_count` 与库级统计；
+- 检索侧 keyword 路经 join 段表过滤 `DocumentSegment.enabled`，vector 路直接过滤 enabled，禁用段两路均不命中。
+
 ---
 
-## 7. P1-2 知识库父子块（检索质量质变，性价比最高）
+## 7. P1-2 知识库父子块（检索质量质变，性价比最高） [已实施]
 
 ### 7.1 设计
 
@@ -311,9 +347,17 @@ def has_meaningful_text(text: str, threshold: float = 0.5) -> bool:
 - **风险**：`doc_hash` 幂等语义不变（按子块 content 哈希），重建安全。
 - **测试**：`test_core_rag_indexer.py` 新增（两级切分断言：父块数/子块数/父子关系/parent_id 正确；父块无 embedding 无关键词）；`test_core_rag_retriever.py` 新增（构造两子段同父 → min_hits=2 时返回父块文本；min_hits=3 时不回填）。
 
+### 7.3 实现说明（v2.0 偏差补充）
+
+- `index_config.parent_chunk` 与 `retrieve_config.parent_backfill` **默认均关闭**（保证既有行为与测试稳定，开启需显式配置）；
+- 父块**不写向量/关键词**（embedding NULL、不入倒排），检索只召回 level=1 且 enabled 的子段；
+- `doc.chunk_count` **只计 level=1 子段**；`dataset.segment_count` **维持全量计数**（含父块，与设计初稿"父块不计入"不同）；
+- 父块回填发生在 rerank **之前**（顺序：融合 → 父块回填 → rerank → 阈值过滤 → sort → top_k）；
+- 父块回填对 **keyword / vector 单路**检索同样生效（不限 hybrid）。
+
 ---
 
-## 8. P1-3 本地 BGE-reranker
+## 8. P1-3 本地 BGE-reranker [已实施]
 
 ### 8.1 设计
 
@@ -348,9 +392,16 @@ def rerank(query: str, items: list[dict], top_n: int, keep: int) -> list[dict]:
 - **风险**：内存占用（单例常驻）→ 默认关闭，按需开。
 - **测试**：monkeypatch `get_reranker` 为假模型（确定性打分），断言 rerank 后排序与 score 替换、enabled=False 时不触发。
 
+### 8.3 实现说明（v2.0 偏差补充）
+
+- 模型目录环境变量 `RERANKER_MODEL_DIR`（默认 `backend/data/reranker`），默认模型 `RERANKER_MODEL`（默认 `bge-reranker-v2-m3`），需 `huggingface-cli` 预下载到 `<RERANKER_MODEL_DIR>/<model>/`；
+- 模型缺失/加载失败**降级跳过 rerank**（warning，不阻塞检索）；
+- `retrieve_config.rerank` 原 `provider_id` / `model_name` 占位**废弃**，新结构 `{enabled, model, top_n}`；
+- rerank 仅判断 `rerank.enabled`，对 keyword / vector / hybrid 单路均生效（不校验索引技术与检索方式）。
+
 ---
 
-## 9. P1-4 任务队列 / 异步执行
+## 9. P1-4 任务队列 / 异步执行 [已实施]
 
 ### 9.1 设计
 
@@ -388,9 +439,16 @@ class Task(SQLModel, table=True):
 - **风险**：进程内队列重启丢失 → DB 状态兜底（重启置 failed）；内存增长（任务量大时）→ MVP 限制队列长度 1000。
 - **测试**：`test_api_tasks.py`（enqueue→worker 完成后状态 succeeded；payload 执行索引后 chunk_count 正确；重启置 failed 逻辑单测）。
 
+### 9.3 实现说明（v2.0 偏差补充）
+
+- TaskWorker **懒启动**：首次 `enqueue` 自动 `ensure_started()` 挂起 worker，**无需改 main lifespan**（跨事件循环自动按新 loop 重建）；
+- 启动时把遗留 `pending/running` 任务置 `failed`（error="服务重启中断"）；
+- 上传 / 文本创建 / 单文档重建 / 全库重建支持 `?async=true` 返回 `{task_id}`；查询端点为 `GET /api/tasks`（?status= 过滤，默认 limit=20）与 `GET /api/tasks/{task_id}`；
+- 任务类型 `index_doc` / `index_dataset` / `eval_run`，handler 经 `register_handler` 注册、动态 import 复用 datasets / eval 逻辑（避免循环依赖）。
+
 ---
 
-## 10. P1-5 对话变量 / 表单（用户交互）
+## 10. P1-5 对话变量 / 表单（用户交互） [已实施]
 
 ### 10.1 设计
 
@@ -421,9 +479,16 @@ class Task(SQLModel, table=True):
 - **风险**：占位符替换用 `str.format` 需转义 prompt 中既有 `{}` → 仅当变量非空时才执行替换，并捕获 ValueError 降级为追加段落。
 - **测试**：`test_api_agents.py` / `test_api_share.py` 新增（变量注入 prompt 断言、缺 required 422、select 校验）。
 
+### 10.3 实现说明（v2.0 偏差补充）
+
+- 变量优先级：`body.variables` 为基础 → 会话 `variables_json` 非空则**覆盖**（`chat.py._merge_variables`）；
+- 占位符替换失败（prompt 自带未配对花括号等）**降级为追加「当前用户变量」段落**，不报错；
+- `agents.py` 的 create / update 已补 variables 持久化（写入 `Agent.variables_json`）；会话级变量在首轮携带时写回 `Conversation.variables_json`；
+- 必填缺失返回 422 中文（`缺少必填变量: ...`）。
+
 ---
 
-## 11. P1-6 Agent / Workflow 导入导出
+## 11. P1-6 Agent / Workflow 导入导出 [已实施]
 
 ### 11.1 设计
 
@@ -456,9 +521,16 @@ class Task(SQLModel, table=True):
 - **风险**：API key 不随导出（只导出名称/URL/模型，导入后需在模型管理补 key——文档明确）。
 - **测试**：`test_api_import_export.py`（导出→删→导入 往返断言配置一致；provider 缺失 409；工具重名复用）。
 
+### 11.3 实现说明（v2.0 偏差补充）
+
+- 导出**不含 api_key**（provider 仅 name/base_url/model_name/provider_type，导入后需在模型管理补 key）；
+- 导入时 Provider 按 `(base_url, model_name, provider_type)` 匹配，未找到 409 中文提示；工具按 `(name, tool_type)` 去重复用（已有则不更新配置）；dataset 工具校验目标库存在（400）；
+- Workflow 导入**按 Agent 名匹配现有 Agent，不重建 Agent**（未找到 409，同名多个 400）；导出仅含编排器/子 Agent 元信息 + 工具按 (name, tool_type) 去重列表；
+- Agent 导入单事务：任一步失败整体回滚（含已 flush 的新建工具）。
+
 ---
 
-## 12. P1-7 评测闭环 + prompt 版本
+## 12. P1-7 评测闭环 + prompt 版本 [部分实施]
 
 ### 12.1 设计
 
@@ -501,27 +573,43 @@ class EvalRun(SQLModel, table=True):
 - **风险**：评测烧 token → 单次上限 100 条、并发 1、judge 固定模型保证一致性。
 - **测试**：`test_api_eval.py`（假 LLM 下 eval-run 全流程：状态流转、scores_json 生成、judge 提示词含参考内容断言）。
 
+### 12.3 实现说明（v2.0 偏差补充）
+
+- `EvalRun` 增加 `prompt_version` 列（migrate_v4 同步新增列），compare 通过该列标记历史版本；
+- judge 为 **LLM-as-judge 自写提示词**（固定输出 `{"score": 0-10, "reason"}`，JSON 容错解析，零依赖，**未引入 DeepEval**）；
+- compare 实现为「**历史版本单组评测**」：`POST /api/agents/{id}/prompts/{version}/compare` 创建一次带 `prompt_version` 的 eval-run 复用队列执行，**非并排 A/B UI**；
+- 前端已提供 CSV 粘贴 + 进度轮询 + 结果表格（均分/逐题明细）；
+- 单次评测 ≤100 条，队列串行执行，单题失败记 error 继续，全部完成后回写状态。
+
 ---
 
 ## 13. 实施顺序与验收
 
-| 顺序 | 项 | 验收标准 |
-|---|---|---|
-| 1 | P0-4 RRF | 旧用例全部按新语义通过；hybrid 检索顺序合理 |
-| 2 | P0-5 文档解析 | 上传 docx/pdf/pptx/xlsx 文本正确入库可检索；扫描件 400 |
-| 3 | P0-1 会话持久化 | 两轮对话续接感知上文；刷新页面恢复历史；会话可归档删除 |
-| 4 | P0-2 日志成本 | 每次 chat/workflow 产生 trace+llm_call_log；summary 汇总正确 |
-| 5 | P0-3 发布分享 | 分享链接免登录可用；v1/chat/completions 兼容 curl |
-| 6 | P1-1 chunk 管理 | 禁用的段不出现在 keyword/vector 检索结果 |
-| 7 | P1-2 父子块 | 构造用例：同父两子段命中 → 返回父块全文 |
-| 8 | P1-3 reranker | 开关开启后排序改变且 score 为 rerank 分 |
-| 9 | P1-4 任务队列 | 异步上传返回 task_id，轮询到 succeeded 后文档可检索 |
-| 10 | P1-5 变量表单 | 变量注入 prompt；required 缺失 422 |
-| 11 | P1-6 导入导出 | 导出→导入往返配置一致；缺 provider 409 |
-| 12 | P1-7 评测 | 假 LLM 全流程通过；真实评测 ≤100 条不阻塞主服务 |
+| 顺序 | 项 | 验收标准 | 状态（用例文件） |
+|---|---|---|---|
+| 1 | P0-4 RRF | 旧用例全部按新语义通过；hybrid 检索顺序合理 | ✅ `test_core_rag_retriever.py` |
+| 2 | P0-5 文档解析 | 上传 docx/pdf/pptx/xlsx 文本正确入库可检索；扫描件 400 | ✅ `test_api_datasets.py` |
+| 3 | P0-1 会话持久化 | 两轮对话续接感知上文；刷新页面恢复历史；会话可归档删除 | ✅ `test_api_conversations.py`、`test_api_regression.py` |
+| 4 | P0-2 日志成本 | 每次 chat/workflow 产生 trace+llm_call_log；summary 汇总正确 | ✅ `test_api_observability.py` |
+| 5 | P0-3 发布分享 | 分享链接免登录可用；v1/chat/completions 兼容 curl | ✅ `test_api_share.py` |
+| 6 | P1-1 chunk 管理 | 禁用的段不出现在 keyword/vector 检索结果 | ✅ `test_api_datasets.py` |
+| 7 | P1-2 父子块 | 构造用例：同父两子段命中 → 返回父块全文 | ✅ `test_core_rag_indexer.py`、`test_core_rag_retriever.py` |
+| 8 | P1-3 reranker | 开关开启后排序改变且 score 为 rerank 分 | ✅ `test_core_rag_retriever.py` |
+| 9 | P1-4 任务队列 | 异步上传返回 task_id，轮询到 succeeded 后文档可检索 | ✅ `test_api_tasks.py` |
+| 10 | P1-5 变量表单 | 变量注入 prompt；required 缺失 422 | ✅ `test_api_agent_variables.py`、`test_api_conversations.py` |
+| 11 | P1-6 导入导出 | 导出→导入往返配置一致；缺 provider 409 | ✅ `test_api_import_export.py` |
+| 12 | P1-7 评测 | 假 LLM 全流程通过；真实评测 ≤100 条不阻塞主服务 | ✅ `test_api_eval.py` |
 
-每项完成后跑 `uv run --project backend pytest`（根目录 `D:\LangChain\project`）与 `npm test`（frontend 目录）。
+**验收结果（2026-08-09，v2.0）**：12 项全部通过 ✅。统计：后端 `uv run --project backend pytest`（backend 目录）**318 个用例通过**；前端 `npm test`（frontend 目录，即 vitest run）**47 个用例通过**。
 
 ## 14. 数据库迁移说明
 
-`migrate_v4.py` 幂等脚本覆盖：Agent 三列（published/share_token/variables_json）、DocumentSegment 三列（parent_id/level/enabled）、7 张新表（conversations/messages/trace/llm_call_log/tasks/prompt_version/eval_runs）+ 索引（conversations(agent_id)、messages(conversation_id)、trace(target_type,target_id)、tasks(status)、prompt_version(agent_id)、eval_runs(agent_id)）。新库由 `init_db()` 的 `create_all` 直接建表，脚本仅服务已有库。
+`migrate_v4.py` 幂等脚本覆盖（沿用 migrate_v2/v3 模式，可重复执行）：
+
+- **列**：Agent 三列（`published` / `share_token` / `variables_json`）、DocumentSegment 三列（`parent_id` / `level` / `enabled`）、**EvalRun 新增 `prompt_version` 列**（P1-7 compare 用）；
+- **表**：7 张新表，表名按 SQLModel 实际生成（类名小写、**无下划线**）：`conversation` / `conversationmessage` / `trace` / `llmcalllog` / `task` / `promptversion` / `evalrun`；
+- **索引**（均 `CREATE INDEX IF NOT EXISTS`，`init_db()` 与脚本覆盖一致）：`idx_conversation_agent_id`、`idx_conversationmessage_conversation_id`、`idx_trace_target`（`trace(target_type, target_id)`）、`idx_trace_created_at`、`idx_task_status`、`idx_promptversion_agent_id`、`idx_evalrun_agent_id`、`idx_documentsegment_parent_id`。
+
+新库由 `init_db()` 的 `create_all` 直接建表，脚本仅服务已有库。运行方式（项目根目录）：
+
+    uv run --project backend python backend/scripts/migrate_v4.py

@@ -249,6 +249,14 @@ def retrieve(
     """
     cfg = json.loads(dataset.retrieve_config or "{}")
     method = search_method or cfg.get("search_method") or "hybrid"
+    # economy 库建库默认检索配置为 hybrid：调用方未显式指定方法时不传 → 强制降级 keyword，
+    # 避免默认配置下的直接检索 400；显式传 hybrid/vector 仍按现状报错
+    if (
+        search_method is None
+        and dataset.indexing_technique == "economy"
+        and method == "hybrid"
+    ):
+        method = "keyword"
     if method not in ("keyword", "vector", "hybrid"):
         raise HTTPException(
             status_code=400,
