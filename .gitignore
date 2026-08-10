@@ -20,6 +20,11 @@ frontend/dist/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
 *.log
 .pytest_cache/
 .coverage
